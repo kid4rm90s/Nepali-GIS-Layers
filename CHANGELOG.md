@@ -12,18 +12,6 @@ not this file.
 > `2026.09.20.023` onward were written as Markdown.
 
 
-## 2026.10.10.014
-
-**Added - a master Enable/disable switch for the whole GalliMap 360 feature:**
-- The card now opens with a single **Enable GalliMap 360°** checkbox. Off - the default - the drop-pin switch, token, radius, status line and both buttons are hidden, no pin is drawn, no map click is consumed and no request is made. The old behaviour had the feature gated on `galliMapEnabled()` but exposed **no control to set it**, so the flag was read by code nothing could write.
-- `applyGalliMapEnabled(enabled)` is the one place the switch takes effect: off removes the pin layer, closes the viewer and reports "GalliMap 360 is switched off."; on reveals the controls and re-places the pin if the drop-pin switch was left on. The state persists under the existing `_wme_nepali_wms_gallimap_enabled` key.
-- Every entry point re-checks the flag: `galliMapShowAt`, the map-click handler and the pin-click handler all return early when it is off, so a disabled feature is silent rather than half-alive.
-
-**Changed - the drop-pin now moves on Alt-click, not a plain click:**
-- The pin switch used to take a **plain left-click** to move the pin and fetch the capture, which meant every ordinary map click silently moved the pin - and collided with the WMS GetFeatureInfo popup that already owns `wme-map-mouse-click`. A plain click is now left untouched for normal WME editing; **Alt-click** moves the pin and looks up that point.
-- The WMS GetFeatureInfo handler now returns early when `altKey` is set, so one Alt-click no longer opens both the WMS popup and the GalliMap lookup.
-- The card help text, the switch label ("Drop pin on map (Alt-click)") and its tooltip were updated to match. A **double-click** still looks up a point directly, so the lookup stays reachable without a keyboard.
-
 ## 2026.10.09.012
 
 **Added - WazeToastr notifications for the GalliMap events you would otherwise miss:**
