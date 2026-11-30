@@ -12,6 +12,112 @@ not this file.
 > `2026.09.20.023` onward were written as Markdown.
 
 
+## 2026.10.10.014
+
+**Added - a master Enable/disable switch for the whole GalliMap 360 feature:**
+- The card now opens with a single **Enable GalliMap 360°** checkbox. Off - the default - the drop-pin switch, token, radius, status line and both buttons are hidden, no pin is drawn, no map click is consumed and no request is made. The old behaviour had the feature gated on `galliMapEnabled()` but exposed **no control to set it**, so the flag was read by code nothing could write.
+- `applyGalliMapEnabled(enabled)` is the one place the switch takes effect: off removes the pin layer, closes the viewer and reports "GalliMap 360 is switched off."; on reveals the controls and re-places the pin if the drop-pin switch was left on. The state persists under the existing `_wme_nepali_wms_gallimap_enabled` key.
+- Every entry point re-checks the flag: `galliMapShowAt`, the map-click handler and the pin-click handler all return early when it is off, so a disabled feature is silent rather than half-alive.
+
+**Changed - the drop-pin now moves on Alt-click, not a plain click:**
+- The pin switch used to take a **plain left-click** to move the pin and fetch the capture, which meant every ordinary map click silently moved the pin - and collided with the WMS GetFeatureInfo popup that already owns `wme-map-mouse-click`. A plain click is now left untouched for normal WME editing; **Alt-click** moves the pin and looks up that point.
+- The WMS GetFeatureInfo handler now returns early when `altKey` is set, so one Alt-click no longer opens both the WMS popup and the GalliMap lookup.
+- The card help text, the switch label ("Drop pin on map (Alt-click)") and its tooltip were updated to match. A **double-click** still looks up a point directly, so the lookup stays reachable without a keyboard.
+
+## 2026.10.09.012
+
+**Added - WazeToastr notifications for the GalliMap events you would otherwise miss:**
+- A `galliMapToast(level, message, durationMs)` helper, mirroring the existing `galliMapStatusMessage`, and used at six points: no token, empty result (`info`), lookup failure (`error`, 8 s), pin switched on (`info`), map centre not ready (`warning`), and token saved or cleared (`success` / `info`).
+- The card keeps its inline status line. The toast is for outcomes the user should notice without watching the panel - a failure, or a completed action - so the transient "Looking for the nearest 360 image..." line is deliberately **not** toasted, which would be pure noise.
+- The helper never throws: if `WazeToastr` is unavailable the call is logged and swallowed, so a lost notification cannot break the lookup that raised it.
+- Works from the pin click, the Alt/double-click lookup, and the "Show at map centre" button alike, because all three route through `galliMapShowAt`.
+
+## 2026.10.09.011
+
+**Fixed - the viewer was draggable only until the second image loaded:**
+- The header is rebuilt by `popup.innerHTML` for every new panorama, but the drag listener was attached inside the one-time `npwInteractive` guard - so the new header element got no listener. The grip avoided this because it was ensured *before* the guard; the header did not follow the same rule. That is why resizing kept working while dragging did not.
+- The drag wiring moved into `ensureGalliMapHeaderDrag`, which is called **every** render and guards on the header element itself (`header.dataset.npwDragWired`), not on the popup. A freshly built header is therefore always wired, and the same node is never wired twice.
+- The drag now reads the popup's **live** `style.left`/`style.top` at pointer-down (falling back to `offsetLeft`/`offsetTop`), so a viewer that was positioned by a previous open drags from where it actually is.
+- `npwInteractive` moved to `ensureGalliMapViewerPopup`, where it is set once at creation and never cleared. It was previously assigned in the block that this change removed, and `positionPopupInViewport` reads it to opt the viewer out of the shared popups' `overflow`/`max-height` and to preserve a dragged position - so leaving it unset would have quietly brought back both of those regressions.
+
+## 2026.10.09.010
+
+**Fixed - the viewer could no longer be moved or resized:**
+- Drawing a panorama replaces the popup's `innerHTML`, which **deletes the resize grip**, while `makeGalliMapViewerInteractive` returned early (`dataset.npwInteractive === '1'`) and so never re-added it. The effect was that the box was interactive only until the second image was drawn.
+- The grip is now ensured on every call (`ensureGalliMapResizeGrip`, idempotent via a `:scope > .npw-gallimap-resize` check) and only the header's drag listener is wired once.
+
+**Fixed - every panorama after the first came up blank (caption filled in, no image):**
+- The renderer samples the container's size when Pannellum is constructed. Closing the viewer sets the popup to `display: none`, so re-opening it with a different image constructed the renderer against a zero-sized box. The first image worked because the popup was newly created and still visible; subsequent ones did not.
+- The popup is now switched to `display: block` and the host's layout is forced (`offsetWidth`/`offsetHeight` read) **before** `pannellum.viewer(...)` is called. `positionPopupInViewport` then runs afterwards, as before.
+- Two smaller clean-ups in the same path: `_galliMapViewerUrl` is cleared when the previous instance is destroyed (so a re-opened image is never mistaken for the one already on screen), and the duplicate `host` declaration in the error branch was renamed to avoid shadowing.
+
+## 2026.10.09.009
+
+**Fixed - `ReferenceError: syncGalliMapPinVisibility is not defined`, which broke the whole script on load:**
+- The GalliMap helper functions live inside `init()`, but `syncAllTogglerVisibility` is declared at the top level of `main()`. Function declarations hoist **within their own function only**, so the outer function could not see a name defined in the inner one, and the call threw during `init()` - taking the entire script down, not just the pin.
+- `init()` now publishes the pin-visibility function to a module-level hook (`syncGalliMapPinVisibilityHook`), and `syncAllTogglerVisibility` calls the hook. It is null until `init()` has run, which is exactly the period during which there is no pin to sync.
+- This mirrors the existing `syncClosureLayerVisibility` pattern: layer-sync functions that need to run from the master-toggle path are declared at `main()` scope.
+
+## 2026.10.09.008
+
+**Added - a drop-pin for GalliMap lookups:**
+- New **"Drop pin on map"** switch in the GalliMap card. With it on, a click on the map moves a pin to that point and fetches the nearest 360 capture for it. Clicking the pin re-opens its panorama.
+- The pin is a normal SDK point layer (`NP_GalliMap_Pin`) with an inline-SVG `externalGraphic`, so it needs no extra `@connect` and cannot be blocked by the page CSP. Its position is remembered, and it is restored on the next load if the switch was left on.
+- **One request per placement, not per pointer-move.** The lookup fires on click, not while a pointer is moving. GalliMap lookups are metered against the user's own token, and fetching continuously during a drag would fire dozens of requests per gesture and risk the token being rate-limited. This is why the pin is placed by click rather than dragged.
+- The pin obeys the script's **master layer-switcher checkbox** (`syncGalliMapPinVisibility`, wired into `syncAllTogglerVisibility`), so the master switch hides it along with every other layer instead of leaving it stranded.
+- The Alt-click and double-click lookups still work and are unaffected; the card's help text now mentions all three ways to look up a point.
+
+## 2026.10.09.007
+
+**Changed - the GalliMap 360 viewer can now be moved and resized:**
+- **Drag** the header bar to move the viewer. The gesture is tracked on `document` (pointer events with a document-level move/up pair) rather than on the popup, so the pointer can leave the box mid-drag without the drag sticking. The header is the handle on purpose - the panorama keeps Pannellum's own drag-to-look handling untouched.
+- **Resize** by dragging the bottom-right grip. Width and height are clamped to a 320x240 minimum and 95% of the viewport, and the panorama is re-measured through `viewer.resize()` on every move so the image follows the box instead of letterboxing.
+- **The size is remembered** (`_wme_nepali_wms_gallimap_viewer`), so the viewer reopens at the size you last chose instead of resetting to 480x280.
+- **A dragged viewer keeps its position.** `positionPopupInViewport` re-anchors a popup to the clicked point on every open; for the viewer it now re-uses the position you dragged to instead (clamped so a window resize cannot strand it off-screen). The WMS info popups are unaffected.
+- Two smaller corrections that go with it: the viewer is `box-sizing: border-box`, so reading `offsetWidth` and writing `style.width` cannot drift by the border each resize; and the viewer no longer gets the shared popups' `overflow-y: auto` + `max-height`, which would have shown a stray scrollbar on the panorama.
+- The header hint now reads "drag header to move · corner to resize".
+
+## 2026.10.09.006
+
+**Fixed - the viewer loaded the image but sat on "Loading..." forever:**
+- `dynamic: true` alone is not enough. In Pannellum's source the renderer is started only by `b.dynamic && Ma && (P=b.panorama, pa())`, where `Ma` is **`dynamicUpdate`**. With `dynamic` alone the built-in XHR branch is correctly skipped, but `pa()` never runs - so the renderer never initialises, Pannellum's internal load handler `S()` (which hides the loading box and sets the loaded flag) never fires, and the spinner stays up indefinitely.
+- Adding **`dynamicUpdate: true`** triggers `pa()`, which initialises the renderer and runs `S()`, so the panorama draws and the loading box is hidden. No XHR is introduced by this - `dynamicUpdate` only controls whether the already-supplied image is re-read into the texture.
+
+## 2026.10.09.005
+
+**Fixed - the panorama genuinely could not be loaded the way Pannellum normally does it:**
+- Reading WME's live CSP header settled it. The two directives are:
+  - `connect-src 'self' <host allowlist>` - no `data:`, no `blob:`, no `gallimap.com`.
+  - `img-src 'self' data: https: http: blob:` - permissive.
+- Pannellum **does not load the panorama through an `<img>`**. It issues an `XMLHttpRequest` and reads the body with `FileReader`. XHR is governed by `connect-src`, so *every* URL it can be given is blocked: the raw GalliMap host, a `blob:` URL (which produced the `connect-src` violation in `2026.10.09.003`) and a `data:` URL (which did the same in `2026.10.09.004`). A blocked XHR is also what produced `readAsBinaryString: parameter 1 is not of type 'Blob'` - `responseType` was `blob` but no body ever arrived.
+- The panorama is now preloaded into an `HTMLImageElement` from a `blob:` URL (the outbound bytes still come through `GM_xmlhttpRequest`, and `img-src` permits `blob:`, so that load succeeds), and Pannellum is given that **live image object** with **`dynamic: true`**. In dynamic mode Pannellum passes the image straight to `texImage2D` and performs no XHR and no `FileReader`, so the CSP never comes into play.
+- The plain-`<img>` fallback (used when Pannellum itself is unavailable) shares the same preloaded image, so it is unaffected by the CSP too.
+
+## 2026.10.09.004
+
+**Fixed - the panorama was still CSP-blocked, this time by `connect-src`:**
+- `2026.10.09.003` handed Pannellum a `blob:` URL. That cleared the `img-src` block but hit a second directive: *"Connecting to 'blob:https://beta.waze.com/…' violates … `connect-src`"*. Pannellum does not apply the panorama through an `<img>` - it reads it with XHR to extract pixels for WebGL, and **XHR is governed by `connect-src`**, which allows `data:` but not `blob:`.
+- The panorama is now inlined as a **`data:image/jpeg;base64,…` URL**, which satisfies `connect-src`. The bytes are base64-encoded in 32 KB chunks so a multi-megabyte image does not overflow `String.fromCharCode.apply`.
+- The outbound fetch still goes through `GM_xmlhttpRequest`, so the CSP never sees the GalliMap host, and the result is still cached per panorama URL. The blob-specific naming was corrected to `data:` throughout (the tile proxy keeps `blob:` - tiles genuinely are `img-src`).
+
+## 2026.10.09.003
+
+**Fixed - the GalliMap 360 panorama was blocked by WME's Content Security Policy:**
+- The viewer handed the raw `https://image-init.gallimap.com/…jpg` URL to Pannellum (and to the plain-`<img>` fallback), and the page's CSP refused the load with a *"violates the following Content Security Policy directive"* error - so the viewer opened but never showed an image.
+- The panorama is now fetched through `GM_xmlhttpRequest` (privileged, exempt from the page CSP) and displayed from a **`blob:` URL**, which WME's CSP does allow for images. This is the same trick the script already uses for HTTP-only map tiles - see the note on `fetchHttpTile`.
+- The fetch is cached per panorama URL (`_galliMapBlobCache`), so re-opening the same capture costs no second request, and the "already showing this image" short-circuit still avoids a re-render. A failed fetch now leaves a readable message in the popup instead of a silent black box.
+
+## 2026.10.09.002
+
+**Fixed - the GalliMap 360 lookup returned "no capture" for locations that clearly have imagery:**
+- The `getnearestimage` lookup sent the coordinate pair as `lat%2Clng`. GalliMap's own site sends a **literal comma** (`…/27.712649,85.328652/20?accessToken=…`), and this route does not accept the `%2C` spelling - it fails to match and answers **404**. The pair is now sent with a plain comma. The `%2C` form appears in the API docs prose, which is where the mistake came from.
+- The `accessToken` is now sent **raw** rather than through `encodeURIComponent`. Percent-encoding corrupts any token containing `+`, `/` or `=` (every base64/JWT token), and the request is rejected before auth runs.
+- The **404 path was misreported as an empty result.** A 404 means the *request* was rejected (bad URL or token); the documented "nothing here" response is HTTP 200 with `success: false`. The card used to claim "No GalliMap 360 capture within N m - try a larger radius", which sent users to widen the radius for a problem the radius could not fix. That branch has been removed, the API's own `message` is shown instead, and the failing URL is logged so the real cause is visible.
+- The `imgurl` from the envelope is now handled in both shapes it can arrive in: an absolute URL is left untouched, a root-relative `/…` path is resolved against the image host, and the user's token is appended **only** when the URL carries no `accessToken` of its own (the imagery URLs GalliMap publishes do carry one).
+
+**Fixed - Alt-click never triggered the GalliMap lookup:**
+- The handler gated on `evt.altKey`, but the SDK's `SdkMouseEvent` payload is only `{ lat, lon, viewportX, viewportY, x, y }` - there is **no** `altKey`, so the guard was always `undefined` and the lookup never ran from a map click. The modifier is now read from the native `mousedown` (captured at document level, since WME consumes the event before the SDK sees it), and a **double-click** is accepted as well so the lookup is reachable without a keyboard.
+
 ## 2026.10.08.001
 
 **Added - the postal address card gains a category guard and two icon buttons:**
