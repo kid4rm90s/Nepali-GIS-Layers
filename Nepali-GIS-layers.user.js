@@ -1,9 +1,10 @@
 // ==UserScript==
 // @name          Nepali GIS layers
-// @version       2026.10.10.014
+// @version       2026.12.23.001
 // @author        kid4rm90s
 // @description   Displays layers from Nepali GIS services in WME
 // @include      /^https:\/\/(www|beta)\.waze\.com\/(?!user\/)(.{2,6}\/)?editor.*$/
+// @exclude      /^https:\/\/(www|beta)\.waze\.com\/(.{2,6}\/)?editor\/sdk\/.*$/
 // @run-at        document-end
 // @namespace     https://greasyfork.org/en/users/1087400-kid4rm90s
 // @license       MIT
@@ -13,14 +14,10 @@
 // @grant         GM_getResourceText
 // @require       https://greasyfork.org/scripts/560385/code/WazeToastr.js
 // @require       https://update.greasyfork.org/scripts/516445/1480246/Make%20GM%20xhr%20more%20parallel%20again.js
-// @require       https://update.greasyfork.org/scripts/565546/1750869/Preeti%20to%20Unicode%20Converter.js
-// @require       https://update.greasyfork.org/scripts/542477/1742119/wmeGisLBBOX.js
-// @require       https://update.greasyfork.org/scripts/526229/1537672/GeoGMLer.js
-// @require       https://update.greasyfork.org/scripts/524747/1542062/GeoKMLer.js
-// @require       https://cdnjs.cloudflare.com/ajax/libs/proj4js/2.15.0/proj4-src.js
+// @require       https://update.greasyfork.org/scripts/565546/Preeti%20to%20Unicode%20Converter.js
+// @require       https://update.greasyfork.org/scripts/524747/1980179/GeoKMLer.js
 // @connect       geoserver.softwel.com.np
 // @connect       admin.nationalgeoportal.gov.np
-// @connect       localhost:8080
 // @connect       greasyfork.org
 // @connect       geonep.com.np
 // @connect       gis.dmgnepal.gov.np
@@ -43,12 +40,12 @@ and the WME CSS-variable theming are borrowed from the Croatian WMS layers scrip
 
 /* global W */
 /* global WazeToastr */
-/* global $ */
 /* global OpenLayers */
-/* global require */
 /* global GeoKMLer */
 /* global WMEKeyCodes */
 /* global pannellum */
+/* global preeti */
+/* global getWmeSdk */
 
 (function main() {
   ('use strict');
@@ -482,13 +479,20 @@ and the WME CSS-variable theming are borrowed from the Croatian WMS layers scrip
     }
   }
 
+  var _shortcutsSyncInFlight = false;
+
   /** Registers one shortcut with one candidate key string. Returns 'ok' | 'conflict' | 'error'. */
-  function registerShortcutWithKeys(def, keyString) {
-    if (wmeSDK.Shortcuts.isShortcutRegistered({ shortcutId: def.id })) {
-      try { wmeSDK.Shortcuts.deleteShortcut({ shortcutId: def.id }); } catch (e) { /* wasn't registered */ }
+  async function registerShortcutWithKeys(def, keyString) {
+    if (await wmeSDK.Shortcuts.isShortcutRegistered({ shortcutId: def.id })) {
+      try { await wmeSDK.Shortcuts.deleteShortcut({ shortcutId: def.id }); } catch (e) { /* wasn't registered */ }
+    }
+    if (keyString && typeof wmeSDK.Shortcuts.areShortcutKeysInUse === 'function') {
+      try {
+        if (await wmeSDK.Shortcuts.areShortcutKeysInUse({ shortcutKeys: keyString })) return 'conflict';
+      } catch (e) { /* fall through to createShortcut */ }
     }
     try {
-      wmeSDK.Shortcuts.createShortcut({
+      await wmeSDK.Shortcuts.createShortcut({
         shortcutId: def.id,
         description: def.description,
         callback: def.callback,
@@ -503,9 +507,9 @@ and the WME CSS-variable theming are borrowed from the Croatian WMS layers scrip
   }
 
   /** The key WME currently holds for one of our shortcuts (null when keyless). */
-  function registeredKeysFor(shortcutId) {
+  async function registeredKeysFor(shortcutId) {
     try {
-      var all = wmeSDK.Shortcuts.getAllShortcuts();
+      var all = await wmeSDK.Shortcuts.getAllShortcuts();
       for (var i = 0; i < all.length; i++) {
         if (all[i].shortcutId === shortcutId) return all[i].shortcutKeys || null;
       }
@@ -517,8 +521,8 @@ and the WME CSS-variable theming are borrowed from the Croatian WMS layers scrip
   // its own spelling, so compare canonically rather than by string equality. A non-null
   // value we cannot canonicalise still counts as bound - overwriting a working binding
   // would be worse than a stray log line.
-  function keyWasBound(shortcutId, keyString) {
-    var held = registeredKeysFor(shortcutId);
+  async function keyWasBound(shortcutId, keyString) {
+    var held = await registeredKeysFor(shortcutId);
     if (!held) return false;
     if (!_KC) return true;
     var want = _KC.toRaw(keyString);
@@ -531,7 +535,7 @@ and the WME CSS-variable theming are borrowed from the Croatian WMS layers scrip
   // key we want is left untouched, otherwise it is deleted and recreated with the first
   // candidate spelling that actually binds. A key already taken by WME or another script
   // is preserved in storage and the shortcut is registered keyless, with a warning.
-  function initializeSDKShortcuts() {
+  async function initializeSDKShortcuts() {
     if (!wmeSDK?.Shortcuts || sdkShortcutDefs.length === 0) return;
     if (!_KC) return; // nothing can be converted; never overwrite saved records with nulls
 
@@ -561,23 +565,24 @@ and the WME CSS-variable theming are borrowed from the Croatian WMS layers scrip
     var blockedCount = 0;
     var failedToBind = [];
 
-    sdkShortcutDefs.forEach(function (def) {
+    for (var i = 0; i < sdkShortcutDefs.length; i++) {
+      var def = sdkShortcutDefs[i];
       var saved = keys[def.settingsKey] || {};
 
       // Keys we preserved but could not assign last time stay unassigned.
       if (_conflictBlockedKeys.has(def.settingsKey)) {
-        registerShortcutWithKeys(def, null);
+        await registerShortcutWithKeys(def, null);
         blockedCount++;
-        return;
+        continue;
       }
 
       // Already registered with the key we want? Leave it untouched - rewriting a
       // working registration can only disturb WME's own shortcut bookkeeping.
-      if (_isAssignableKeyString(saved.combo) && wmeSDK.Shortcuts.isShortcutRegistered({ shortcutId: def.id })) {
-        var held = registeredKeysFor(def.id);
+      if (_isAssignableKeyString(saved.combo) && (await wmeSDK.Shortcuts.isShortcutRegistered({ shortcutId: def.id }))) {
+        var held = await registeredKeysFor(def.id);
         if (held && (_KC ? _KC.equals(held, saved.combo) : held === saved.combo)) {
           keptCount++;
-          return;
+          continue;
         }
       }
 
@@ -588,23 +593,23 @@ and the WME CSS-variable theming are borrowed from the Croatian WMS layers scrip
       // is confirmed by reading the key back from the SDK, not by trusting the call.
       var candidates = _shortcutKeyCandidates(saved);
       if (candidates.length === 0) {
-        registerShortcutWithKeys(def, null); // never assigned a key
+        await registerShortcutWithKeys(def, null); // never assigned a key
         unassignedCount++;
-        return;
+        continue;
       }
 
       var boundWith = null;
       for (var c = 0; c < candidates.length && boundWith === null; c++) {
-        var outcome = registerShortcutWithKeys(def, candidates[c]);
+        var outcome = await registerShortcutWithKeys(def, candidates[c]);
         if (outcome === 'conflict') {
           // Key taken by WME or another script - preserve the saved value, register
           // keyless, and block so the poll doesn't clobber it back.
           _conflictBlockedKeys.add(def.settingsKey);
           conflicts.push(def.description + ' (' + saved.combo + ')');
-          registerShortcutWithKeys(def, null);
+          await registerShortcutWithKeys(def, null);
           break;
         }
-        if (outcome === 'ok' && keyWasBound(def.id, candidates[c])) boundWith = candidates[c];
+        if (outcome === 'ok' && (await keyWasBound(def.id, candidates[c]))) boundWith = candidates[c];
       }
 
       if (boundWith !== null) {
@@ -617,10 +622,10 @@ and the WME CSS-variable theming are borrowed from the Croatian WMS layers scrip
       } else {
         // Nothing bound. Register keyless so the shortcut still appears in WME's list,
         // and leave the saved value intact so the next reload retries.
-        registerShortcutWithKeys(def, null);
-        failedToBind.push(def.settingsKey + ' (tried ' + JSON.stringify(candidates) + ', SDK reports ' + JSON.stringify(registeredKeysFor(def.id)) + ')');
+        await registerShortcutWithKeys(def, null);
+        failedToBind.push(def.settingsKey + ' (tried ' + JSON.stringify(candidates) + ', SDK reports ' + JSON.stringify(await registeredKeysFor(def.id)) + ')');
       }
-    });
+    }
 
     saveShortcutKeys(keys);
 
@@ -650,9 +655,11 @@ and the WME CSS-variable theming are borrowed from the Croatian WMS layers scrip
   // WME moves a key away from its previous owner when the user reassigns it, so the
   // SDK state is the source of truth. This syncs SDK -> localStorage for shortcuts
   // the user changed in WME Settings -> Keyboard Shortcuts.
-  function checkSDKShortcutsChanged() {
+  async function checkSDKShortcutsChanged() {
+    if (_shortcutsSyncInFlight) return;
     if (!wmeSDK?.Shortcuts || sdkShortcutDefs.length === 0 || !_KC) return;
-
+    _shortcutsSyncInFlight = true;
+    try {
     var defsById = {};
     sdkShortcutDefs.forEach(function (def) {
       defsById[def.id] = def;
@@ -660,7 +667,8 @@ and the WME CSS-variable theming are borrowed from the Croatian WMS layers scrip
 
     var sdkState = {}; // settingsKey -> { raw, combo }
     var combos = {}; // combo -> [settingsKey]
-    wmeSDK.Shortcuts.getAllShortcuts().forEach(function (shortcut) {
+      var allShortcuts = await wmeSDK.Shortcuts.getAllShortcuts();
+      allShortcuts.forEach(function (shortcut) {
       var def = defsById[shortcut.shortcutId];
       if (!def) return;
       var normalized = _normalizeShortcut(shortcut.shortcutKeys);
@@ -676,7 +684,7 @@ and the WME CSS-variable theming are borrowed from the Croatian WMS layers scrip
       var savedCombo = keys[settingsKey]?.combo || null;
       var sdkCombo = sdkState[settingsKey].combo || null;
 
-      // Stale value from a moved key (SDK quirk) - ignore until it really changes.
+        // Stale value from a moved key (SDK quirk fixed in v2.377; kept as defensive guard).
       if (_conflictStaleKeys.has(settingsKey)) {
         if (sdkCombo === _conflictStaleKeys.get(settingsKey)) return;
         _conflictStaleKeys.delete(settingsKey);
@@ -723,37 +731,48 @@ and the WME CSS-variable theming are borrowed from the Croatian WMS layers scrip
       WazeToastr.Alerts.success(scriptName, 'Keyboard shortcut(s) saved.', false, false, 2500);
     } catch (e) {
       console.warn(scriptName + ': WazeToastr success failed', e);
+      }
+    } finally {
+      _shortcutsSyncInFlight = false;
     }
   }
 
   function startShortcutKeySync() {
     if (_shortcutsSyncTimer) return;
     var handler = function () {
-      try {
-        checkSDKShortcutsChanged();
-      } catch (e) {
+      checkSDKShortcutsChanged().catch(function (e) {
         console.error(scriptName + ': shortcut sync failed', e);
-      }
+      });
     };
+    document.addEventListener('visibilitychange', function () {
+      if (document.hidden) handler();
+    });
     window.addEventListener('beforeunload', handler);
-    _shortcutsSyncTimer = setInterval(handler, 5000);
+    _shortcutsSyncTimer = setInterval(function () {
+      if (!document.hidden) handler();
+    }, 5000);
   }
 
-  // WME's map model has no centre until the map is centred, and reading .lat from a
-  // null centre throws a TypeError inside the shift maths. Falls back to the OL2 map
-  // centre (same value) and finally to Nepal's latitude - it only scales metres to
-  // degrees, so a rough value is harmless.
-  function getMapCenterLat() {
+  // Cached map centre latitude populated from wmeSDK.Map.getMapCenter() on init and
+  // wme-map-move-end. Falls back to Nepal's latitude (27.7) until the first read - it
+  // only scales metres to degrees in shift maths, so a cached value is exact enough and
+  // avoids legacy W.map.getCenter() calls.
+  var _cachedMapCenterLat = 27.7;
+
+  async function refreshMapCenterLat() {
     try {
-      var center = W.map.getCenter();
-      if (center && typeof center.lat === 'number') return center.lat;
-      var olMap = W.map.getOLMap();
-      var olCenter = olMap && olMap.getCenter();
-      if (olCenter && typeof olCenter.lat === 'number') return olCenter.lat;
+      var center = await wmeSDK.Map.getMapCenter();
+      if (center && typeof center.lat === 'number' && isFinite(center.lat)) {
+        _cachedMapCenterLat = center.lat;
+      }
     } catch (e) {
-      // Ignore - fall through to the default below.
+      // Ignore - keep last cached latitude.
     }
-    return 27.7;
+    return _cachedMapCenterLat;
+  }
+
+  function getMapCenterLat() {
+    return _cachedMapCenterLat;
   }
 
   // Helper: refresh the shared shift dropdown of the "Layer tools" card.
@@ -930,33 +949,18 @@ and the WME CSS-variable theming are borrowed from the Croatian WMS layers scrip
   var _styleDbPromise = null;
   var _styleApplyTimer = null;
 
-  // Whether this browser understands the IndexedDB 3 `IDBTransactionOptions` dictionary.
-  // Older engines ignore a third argument to `transaction()` rather than throwing, so passing
-  // it unconditionally would be harmless - but a future spec change could make it a TypeError,
-  // and this keeps the intent explicit. Probed once, then cached.
+  // Whether this browser understands the IndexedDB 3 `IDBTransactionOptions` dictionary
+  // (`durability`). Checking the prototype property is synchronous, spec-accurate across
+  // Chrome/Edge/Firefox/Safari, and avoids opening a throwaway probe database (note:
+  // `db.transaction([], ...)` with an empty store list always throws InvalidAccessError).
   var _idbDurabilitySupported = null;
   function idbSupportsDurability() {
     if (_idbDurabilitySupported !== null) return _idbDurabilitySupported;
-    _idbDurabilitySupported = false;
     try {
-      // A probe database that is deleted immediately - the only reliable feature test for a
-      // dictionary member that is otherwise silently ignored.
-      var probe = indexedDB.open('_npw_idb_probe_' + Date.now());
-      probe.onsuccess = function () {
-        var db = probe.result;
-        try {
-          var tx = db.transaction([], 'readonly', { durability: 'relaxed' });
-          _idbDurabilitySupported = !!tx && tx.durability === 'relaxed';
-        } catch (e) {
-          _idbDurabilitySupported = false;
-        }
-        db.close();
-        try {
-          indexedDB.deleteDatabase(db.name);
-        } catch (e) {
-          // Ignore - the probe database is tiny and carries no data.
-        }
-      };
+      _idbDurabilitySupported =
+        typeof IDBTransaction !== 'undefined' &&
+        !!IDBTransaction.prototype &&
+        'durability' in IDBTransaction.prototype;
     } catch (e) {
       _idbDurabilitySupported = false;
     }
@@ -1089,6 +1093,147 @@ and the WME CSS-variable theming are borrowed from the Croatian WMS layers scrip
   function styleDbDelete(key) {
     return styleDbRequest('readwrite', function (store) {
       return store.delete(key);
+    });
+  }
+
+  // --- IndexedDB 3 ephemeral cache database (separate from NepaliWMSFeatureStyles so
+  //     user styles are never touched and loadFeatureStyles()'s getAll() stays fast).
+  //     Uses { durability: 'relaxed' } + tx.commit() for fast OS-cache writes:
+  //       'gis'       -> parsed Nepal GIS KMLs & dissolved outlines (7-day TTL, max 150)
+  //       'panoramas' -> compressed GalliMap 360 JPEG Blobs (7-day TTL, max 20)
+  var GIS_CACHE_DB_NAME = 'NepaliWMSGisCache';
+  var GIS_CACHE_DB_VERSION = 1;
+  var GIS_CACHE_STORE = 'gis';
+  var PANO_CACHE_STORE = 'panoramas';
+  var GIS_CACHE_TTL_MS = 7 * 24 * 60 * 60 * 1000;
+  var PANO_CACHE_TTL_MS = 7 * 24 * 60 * 60 * 1000;
+  var GIS_CACHE_MAX_ENTRIES = 150;
+  var PANO_CACHE_MAX_ENTRIES = 20;
+  var _gisCacheDbPromise = null;
+
+  function openGisCacheDb() {
+    if (_gisCacheDbPromise) return _gisCacheDbPromise;
+    _gisCacheDbPromise = new Promise(function (resolve, reject) {
+      if (typeof indexedDB === 'undefined') {
+        resolve(null);
+        return;
+      }
+      var request;
+      try {
+        request = indexedDB.open(GIS_CACHE_DB_NAME, GIS_CACHE_DB_VERSION);
+      } catch (e) {
+        reject(e);
+        return;
+      }
+      request.onupgradeneeded = function (event) {
+        var db = event.target.result;
+        if (!db.objectStoreNames.contains(GIS_CACHE_STORE)) {
+          var gisStore = db.createObjectStore(GIS_CACHE_STORE, { keyPath: 'key' });
+          gisStore.createIndex('ts', 'ts', { unique: false });
+        }
+        if (!db.objectStoreNames.contains(PANO_CACHE_STORE)) {
+          var panoStore = db.createObjectStore(PANO_CACHE_STORE, { keyPath: 'key' });
+          panoStore.createIndex('ts', 'ts', { unique: false });
+        }
+      };
+      request.onsuccess = function (event) {
+        resolve(event.target.result);
+      };
+      request.onerror = function () {
+        reject(request.error);
+      };
+    }).catch(function (e) {
+      console.warn(scriptName + ': IndexedDB cache unavailable, falling back to network.', e);
+      _gisCacheDbPromise = null;
+      return null;
+    });
+    return _gisCacheDbPromise;
+  }
+
+  /** Reads a non-expired entry from NepaliWMSGisCache (null on miss, expiry, or IDB failure). */
+  function idbCacheGet(storeName, key, ttlMs) {
+    return openGisCacheDb()
+      .then(function (db) {
+        if (!db) return null;
+        return new Promise(function (resolve) {
+          var tx;
+          try {
+            tx = db.transaction([storeName], 'readonly', idbCacheTransactionOptions());
+          } catch (e) {
+            resolve(null);
+            return;
+          }
+          var req = tx.objectStore(storeName).get(key);
+          req.onsuccess = function () {
+            var rec = req.result;
+            if (!rec || !rec.ts || Date.now() - rec.ts > ttlMs) {
+              resolve(null);
+              return;
+            }
+            resolve(rec);
+          };
+          req.onerror = function () { resolve(null); };
+          tx.onerror = function () { resolve(null); };
+          tx.onabort = function () { resolve(null); };
+        });
+      })
+      .catch(function () {
+        return null;
+      });
+  }
+
+  /** Writes an entry into NepaliWMSGisCache with relaxed durability and prunes oldest entries past maxEntries. */
+  function idbCachePut(storeName, record, maxEntries) {
+    return openGisCacheDb()
+      .then(function (db) {
+        if (!db) return;
+        return new Promise(function (resolve) {
+          var tx;
+          try {
+            tx = db.transaction([storeName], 'readwrite', idbCacheTransactionOptions());
+          } catch (e) {
+            resolve();
+            return;
+          }
+          var store = tx.objectStore(storeName);
+          var putReq = store.put(record);
+          putReq.onsuccess = function () {
+            if (!maxEntries || !store.indexNames.contains('ts')) {
+              if (typeof tx.commit === 'function') {
+                try { tx.commit(); } catch (e) { /* closing */ }
+              }
+              return;
+            }
+            var countReq = store.count();
+            countReq.onsuccess = function () {
+              var excess = (countReq.result || 0) - maxEntries;
+              if (excess <= 0) {
+                if (typeof tx.commit === 'function') {
+                  try { tx.commit(); } catch (e) { /* closing */ }
+                }
+                return;
+              }
+              var removed = 0;
+              var cursorReq = store.index('ts').openKeyCursor(null, 'next');
+              cursorReq.onsuccess = function () {
+                var cursor = cursorReq.result;
+                if (cursor && removed < excess) {
+                  store.delete(cursor.primaryKey);
+                  removed++;
+                  cursor.continue();
+                } else if (typeof tx.commit === 'function') {
+                  try { tx.commit(); } catch (e) { /* closing */ }
+                }
+              };
+            };
+          };
+          tx.oncomplete = function () { resolve(); };
+          tx.onerror = function () { resolve(); };
+          tx.onabort = function () { resolve(); };
+        });
+      })
+      .catch(function () {
+        // Cache writes are best-effort; never fail a render on quota or private mode.
     });
   }
 
@@ -1296,20 +1441,26 @@ and the WME CSS-variable theming are borrowed from the Croatian WMS layers scrip
     }, 200);
   }
 
-  function applyStyleToLoadedLayers(onlyLayerName) {
-    var refreshed = 0;
+  async function applyStyleToLoadedLayers(onlyLayerName) {
+    var targets = [];
     loadedGeoJSONLayers.forEach(function (info) {
       if (onlyLayerName && info.name !== onlyLayerName) return;
       if (!layerStyleStates[info.name]) return;
       writeLayerStyleState(info.name, resolveStyleValues(rawStyleValues(info.name)));
       applyLayerStyleAugment(info.name);
+      targets.push(info);
+    });
+    var refreshed = 0;
+    await Promise.all(
+      targets.map(async function (info) {
       try {
-        wmeSDK.Map.redrawLayer({ layerName: info.name });
+          await wmeSDK.Map.redrawLayer({ layerName: info.name });
         refreshed++;
       } catch (e) {
         console.warn(scriptName + ': could not restyle layer ' + info.name, e);
       }
-    });
+      })
+    );
     return refreshed;
   }
 
@@ -1395,6 +1546,7 @@ and the WME CSS-variable theming are borrowed from the Croatian WMS layers scrip
   var lmcDebounceTimer = null;
   var lmcEvictTimer = null;        // follow-up pass once a pending eviction's grace ends
   var lmcUpdateInFlight = false;
+  var lmcUpdatePending = false;
   var lmcBboxBuildPromise = null;
   var lmcViewFilterEnabled = true; // put only the features inside the padded view on a layer
   var lmcLayerWindows = {};        // layerName -> { box, ids } = what is currently on the layer
@@ -1417,9 +1569,9 @@ and the WME CSS-variable theming are borrowed from the Croatian WMS layers scrip
   }
 
   /** Current viewport as a bbox array (null while the map has no extent yet). */
-  function lmcViewportBbox() {
+  async function lmcViewportBbox() {
     try {
-      var extent = wmeSDK.Map.getMapExtent();
+      var extent = await wmeSDK.Map.getMapExtent();
       if (!extent || extent.length !== 4) return null;
       return [extent[0], extent[1], extent[2], extent[3]];
     } catch (e) {
@@ -1513,8 +1665,8 @@ and the WME CSS-variable theming are borrowed from the Croatian WMS layers scrip
   }
 
   /** The current view grown by LMC_WINDOW_PADDING, i.e. what a layer should carry. */
-  function paddedViewBox() {
-    var viewport = lmcViewportBbox();
+  async function paddedViewBox() {
+    var viewport = await lmcViewportBbox();
     return viewport ? lmcPadBbox(viewport, LMC_WINDOW_PADDING) : null;
   }
 
@@ -1524,15 +1676,15 @@ and the WME CSS-variable theming are borrowed from the Croatian WMS layers scrip
     return outer[0] <= inner[0] && outer[1] <= inner[1] && outer[2] >= inner[2] && outer[3] >= inner[3];
     }
 
-  function addFeaturesToLmcLayer(layerName, features) {
+  async function addFeaturesToLmcLayer(layerName, features) {
     if (!features.length) return;
-    wmeSDK.Map.dangerouslyAddFeaturesToLayerWithoutValidation({ features: features, layerName: layerName });
+    await wmeSDK.Map.dangerouslyAddFeaturesToLayerWithoutValidation({ features: features, layerName: layerName });
   }
 
   // Makes a layer carry exactly the features inside the padded view.
   // `force` re-windows even when the current window already covers the view - used after
   // a load, a shift or a switch flip, when the coordinates or the mode changed.
-  function windowLayerFeatures(info, force) {
+  async function windowLayerFeatures(info, force) {
     if (!info) return;
 
     var record = lmcLayerWindows[info.name];
@@ -1542,7 +1694,7 @@ and the WME CSS-variable theming are borrowed from the Croatian WMS layers scrip
       if (!record) return;
       delete lmcLayerWindows[info.name];
       try {
-        addFeaturesToLmcLayer(
+        await addFeaturesToLmcLayer(
           info.name,
           info.sdkFeatures.filter(function (feature) {
             return !record.ids[feature.id];
@@ -1554,7 +1706,7 @@ and the WME CSS-variable theming are borrowed from the Croatian WMS layers scrip
       return;
     }
 
-    var view = paddedViewBox();
+    var view = await paddedViewBox();
     if (!view) return; // no map extent yet - leave the layer as it is
     if (!force && record && boxContains(record.box, view)) return; // nothing new is needed
 
@@ -1584,8 +1736,8 @@ and the WME CSS-variable theming are borrowed from the Croatian WMS layers scrip
     });
 
     try {
-      if (staleIds.length) wmeSDK.Map.removeFeaturesFromLayer({ layerName: info.name, featureIds: staleIds });
-      addFeaturesToLmcLayer(info.name, wantedFeatures);
+      if (staleIds.length) await wmeSDK.Map.removeFeaturesFromLayer({ layerName: info.name, featureIds: staleIds });
+      await addFeaturesToLmcLayer(info.name, wantedFeatures);
     } catch (e) {
       console.warn(scriptName + ': could not re-window ' + info.name, e);
       return;
@@ -1595,10 +1747,12 @@ and the WME CSS-variable theming are borrowed from the Croatian WMS layers scrip
   }
 
   /** Re-windows every loaded feature layer (post-pan, after a switch flip, ...). */
-  function rewindowLoadedFeatureLayers(force) {
-    loadedGeoJSONLayers.forEach(function (info) {
-      windowLayerFeatures(info, force);
-    });
+  async function rewindowLoadedFeatureLayers(force) {
+    await Promise.all(
+      loadedGeoJSONLayers.map(function (info) {
+        return windowLayerFeatures(info, force);
+      })
+    );
   }
 
   /** Debounced re-window after a pan/zoom, so dragging the map does not churn per frame. */
@@ -1683,7 +1837,7 @@ and the WME CSS-variable theming are borrowed from the Croatian WMS layers scrip
           console.warn(scriptName + ': ward ' + ward + ' ' + kind + ' returned no features.');
           continue;
         }
-        createGeoJSONLayer(data, layerName, ward, kind);
+        await createGeoJSONLayer(data, layerName, ward, kind);
         lmcActiveLayers.set(layerName, { ward: ward, kind: kind, bbox: box, lastSeen: Date.now() });
         added++;
       } catch (e) {
@@ -1698,12 +1852,12 @@ and the WME CSS-variable theming are borrowed from the Croatian WMS layers scrip
   async function removeLmcLayer(layerName) {
     if (findGeoJsonLayer(layerName)) {
       try {
-        wmeSDK.Map.removeAllFeaturesFromLayer({ layerName: layerName });
+        await wmeSDK.Map.removeAllFeaturesFromLayer({ layerName: layerName });
       } catch (e) {
         // Already gone - the removeLayer below is enough.
       }
       try {
-        wmeSDK.Map.removeLayer({ layerName: layerName });
+        await wmeSDK.Map.removeLayer({ layerName: layerName });
       } catch (e) {
         if (!(wmeSDK.Errors && e instanceof wmeSDK.Errors.InvalidStateError)) {
           console.warn(scriptName + ': could not remove layer ' + layerName, e);
@@ -1775,10 +1929,15 @@ and the WME CSS-variable theming are borrowed from the Croatian WMS layers scrip
 
   /** Master routine: fetch the ticked wards in view, then prune what has left it. */
   async function updateLmcViewportLayers() {
-    if (!lmcAutoEnabled || lmcUpdateInFlight) return;
+    if (!lmcAutoEnabled) return;
+    if (lmcUpdateInFlight) {
+      lmcUpdatePending = true;
+      return;
+    }
     lmcUpdateInFlight = true;
+    lmcUpdatePending = false;
 
-    var viewport = lmcViewportBbox();
+    var viewport = await lmcViewportBbox();
     try {
       if (!viewport) {
         setLmcStatus('Waiting for the map…');
@@ -1787,7 +1946,7 @@ and the WME CSS-variable theming are borrowed from the Croatian WMS layers scrip
 
       var zoom = 0;
       try {
-        zoom = wmeSDK.Map.getZoomLevel();
+        zoom = await wmeSDK.Map.getZoomLevel();
       } catch (e) {
         zoom = LMC_MIN_ZOOM;
       }
@@ -1842,6 +2001,10 @@ and the WME CSS-variable theming are borrowed from the Croatian WMS layers scrip
       setLmcStatus('Error: ' + e.message);
     } finally {
       lmcUpdateInFlight = false;
+      if (lmcUpdatePending && lmcAutoEnabled) {
+        lmcUpdatePending = false;
+        scheduleLmcViewportUpdate();
+      }
     }
   }
 
@@ -1928,20 +2091,24 @@ and the WME CSS-variable theming are borrowed from the Croatian WMS layers scrip
     else if (!enabled) setLmcStatus('Ward ' + ward + ' layers removed');
   }
 
-  /** Removes every loaded feature layer (the ward group's "Clear" button). */
+  /** Removes every Lalitpur HN ward layer (the LMC card's "Clear" button), leaving
+   *  unrelated feature layers such as Nepal GIS layers untouched. */
   async function clearLmcViewportLayers() {
-    // `loadedGeoJSONLayers` is the authoritative list - it also covers a layer that is
-    // no longer tracked in lmcActiveLayers (one loaded before the group was rebuilt),
-    // so nothing can be left behind on the map.
-    var names = loadedGeoJSONLayers.map(function (info) {
-      return info.name;
+    // Union of lmcActiveLayers and any LMC_Ward_* entry still in loadedGeoJSONLayers so
+    // untracked LMC layers are cleaned up too without touching Nepal GIS (NP_*) layers.
+    var nameSet = new Set(lmcActiveLayers.keys());
+    loadedGeoJSONLayers.forEach(function (info) {
+      if (info && typeof info.name === 'string' && info.name.indexOf('LMC_Ward_') === 0) {
+        nameSet.add(info.name);
+      }
     });
+    var names = Array.from(nameSet);
     for (var i = 0; i < names.length; i++) {
       await removeLmcLayer(names[i]);
     }
     setLmcStatus(names.length > 0 ? 'Cleared ' + names.length + ' layer(s)' : 'Nothing to clear');
     if (names.length > 0) {
-      WazeToastr.Alerts.success(scriptName, 'Removed ' + names.length + ' layer(s)', false, false, 2000);
+      WazeToastr.Alerts.success(scriptName, 'Removed ' + names.length + ' Lalitpur ward layer(s)', false, false, 2000);
     }
   }
 
@@ -2097,6 +2264,7 @@ and the WME CSS-variable theming are borrowed from the Croatian WMS layers scrip
   var npGisDebounceTimer = null;
   var npGisEvictTimer = null;
   var npGisUpdateInFlight = false;
+  var npGisUpdatePending = false;
   var npGisRootIndexCache = null;           // KML_Wards/index.json
   var npGisProvinceIndexCache = new Map();  // provKey -> the KML_Wards province manifest
   var npGisMunicipalityIndexCache = new Map(); // provKey -> the KML_Municipality manifest
@@ -2244,10 +2412,11 @@ and the WME CSS-variable theming are borrowed from the Croatian WMS layers scrip
     };
   }
 
-  // GeoKMLer hands back Multi* geometries, and every split part must own its properties
-  // object: createGeoJSONLayer writes `__bbox` and `custom_label` per feature, so a
-  // shared properties object would make the last part's bbox win for all of them.
-  // Z ordinates are stripped later by createGeoJSONLayer (removeZCoordinates).
+  // Flattens Multi* GeoJSON geometries (e.g. dissolved outlines/*.json) into single
+  // geometries and gives every feature its own cloned properties object:
+  // createGeoJSONLayer writes `__bbox` and `custom_label` per feature, so a shared
+  // properties object would make the last part's bbox win for all of them.
+  // GeoKMLer v3 already flattens MultiGeometry, clones properties, and drops elevation.
   function npGisFlattenCollection(collection) {
     var features = [];
     var source = (collection && collection.features) || [];
@@ -2290,21 +2459,34 @@ and the WME CSS-variable theming are borrowed from the Croatian WMS layers scrip
     return { type: 'FeatureCollection', features: features };
   }
 
-  // Downloads + parses one KML once per session (the parsed features are reused, so a pan
-  // back is free). `basePath` keeps the two KML trees apart - a ward file and a
-  // municipality file can share a basename, so the cache key is the full relative path.
+  // Downloads + parses one KML, caching the parsed GeoJSON features in IndexedDB 3
+  // (NepaliWMSGisCache / 'gis', durability: 'relaxed') so revisits survive reloads, RAM is
+  // not filled with every visited ward, and every read returns a fresh structured-cloned
+  // copy (safe against in-place coordinate shifts). Concurrent requests for the same key
+  // share one in-flight Promise in npGisFeatureCache and release it on settle.
   function getNpGisKmlFeatures(basePath, item) {
     var cacheKey = basePath + item.file;
+    var dbKey = 'kml:' + cacheKey;
     if (!npGisFeatureCache.has(cacheKey)) {
-      npGisFeatureCache.set(
-        cacheKey,
-        npGisFetchText(npGisUrl(cacheKey), NP_GIS_KML_TIMEOUT_MS)
-          .then(function (text) {
+      var pending = idbCacheGet(GIS_CACHE_STORE, dbKey, GIS_CACHE_TTL_MS)
+        .then(function (cached) {
+          if (cached && Array.isArray(cached.features)) {
+            return {
+              geojson: { type: 'FeatureCollection', features: cached.features },
+              features: cached.features,
+            };
+          }
+          return npGisFetchText(npGisUrl(cacheKey), NP_GIS_KML_TIMEOUT_MS).then(function (text) {
             if (typeof GeoKMLer !== 'function') {
               throw new Error('GeoKMLer is unavailable - check the @require entry');
             }
             var reader = new GeoKMLer();
-            var collection = npGisFlattenCollection(reader.toGeoJSON(reader.read(text), true));
+            // GeoKMLer v3.0.0: toGeoJSON(doc, includeCrs, dropElevation, style, castTypes, rfc7946Winding)
+            // Keep style=false and castTypes=false so KML inline styles do not pollute feature
+            // properties and existing string ex_* fields keep exact compatibility.
+            var collection = npGisFlattenCollection(
+              reader.toGeoJSON(reader.read(text), false, true, false, false, true)
+            );
             if (collection.features.length > 0 && !npGisPropertyLogged) {
               npGisPropertyLogged = true;
               console.log(
@@ -2312,38 +2494,42 @@ and the WME CSS-variable theming are borrowed from the Croatian WMS layers scrip
                 Object.keys(collection.features[0].properties)
               );
             }
+            // Persist parsed features in IndexedDB 3 (best-effort, non-blocking).
+            idbCachePut(GIS_CACHE_STORE, { key: dbKey, ts: Date.now(), features: collection.features }, GIS_CACHE_MAX_ENTRIES);
             return { geojson: collection, features: collection.features };
-          })
-          .catch(function (e) {
-            npGisFeatureCache.delete(cacheKey); // allow a retry on a later pass
-            throw e;
-          })
-      );
+          });
+        })
+        .finally(function () {
+          npGisFeatureCache.delete(cacheKey);
+        });
+      npGisFeatureCache.set(cacheKey, pending);
     }
     return npGisFeatureCache.get(cacheKey);
   }
 
-  // Downloads + caches one dissolved-outline FeatureCollection. These files are already
-  // WGS84 with no Z, so no transform pass is needed - but they ARE flattened, because
-  // province.json ships two MultiPolygons and the ward KMLs are flattened for the same
-  // reason (single geometries are what the SDK layer handling is happiest with).
+  // Downloads + caches one dissolved-outline FeatureCollection in IndexedDB 3 ('gis' store).
+  // Concurrent requests for the same outline file share one in-flight Promise.
   function getNpGisOutlineFeatures(relPath) {
+    var dbKey = 'outline:' + relPath;
     if (!npGisOutlineCache.has(relPath)) {
-      npGisOutlineCache.set(
-        relPath,
-        npGisFetchText(npGisUrl(NP_GIS_OUTLINES_PATH + relPath), NP_GIS_OUTLINE_TIMEOUT_MS)
-          .then(function (text) {
+      var pending = idbCacheGet(GIS_CACHE_STORE, dbKey, GIS_CACHE_TTL_MS)
+        .then(function (cached) {
+          if (cached && Array.isArray(cached.features) && cached.features.length > 0) {
+            return cached.features;
+          }
+          return npGisFetchText(npGisUrl(NP_GIS_OUTLINES_PATH + relPath), NP_GIS_OUTLINE_TIMEOUT_MS).then(function (text) {
             var collection = npGisFlattenCollection(JSON.parse(text));
             if (collection.features.length === 0) {
               throw new Error('no features in ' + relPath);
             }
+            idbCachePut(GIS_CACHE_STORE, { key: dbKey, ts: Date.now(), features: collection.features }, GIS_CACHE_MAX_ENTRIES);
             return collection.features;
-          })
-          .catch(function (e) {
-            npGisOutlineCache.delete(relPath); // allow a retry on a later pass
-            throw e;
-          })
-      );
+          });
+        })
+        .finally(function () {
+          npGisOutlineCache.delete(relPath);
+        });
+      npGisOutlineCache.set(relPath, pending);
     }
     return npGisOutlineCache.get(relPath);
   }
@@ -2368,7 +2554,7 @@ and the WME CSS-variable theming are borrowed from the Croatian WMS layers scrip
     npGisActiveLayers.set(layerName, { level: level, file: relPath, bbox: bbox, lastSeen: Date.now() });
     layerStyleAugments[layerName] = npGisLevelAugment(level);
     try {
-      createGeoJSONLayer(
+      await createGeoJSONLayer(
         { type: 'FeatureCollection', features: features },
         layerName,
         displayKey,
@@ -2400,7 +2586,7 @@ and the WME CSS-variable theming are borrowed from the Croatian WMS layers scrip
       // 'ward' type: labelled from custom_label, which createGeoJSONLayer fills from
       // the KML's ex_Address. `wardNo` only feeds the log line; the shift pairing in
       // shiftGeoJsonLayer looks for LMC_Ward_* partners and simply finds none.
-      createGeoJSONLayer(loaded.geojson, layerName, item.municipality || item.district, 'ward');
+      await createGeoJSONLayer(loaded.geojson, layerName, item.municipality || item.district, 'ward');
     } catch (e) {
       npGisActiveLayers.delete(layerName); // allow a retry on a later pass
       delete layerStyleAugments[layerName];
@@ -2437,7 +2623,7 @@ and the WME CSS-variable theming are borrowed from the Croatian WMS layers scrip
     });
     layerStyleAugments[layerName] = npGisLevelAugment('municipality');
     try {
-      createGeoJSONLayer(
+      await createGeoJSONLayer(
         loaded.geojson,
         layerName,
         item.municipality || base,
@@ -2560,10 +2746,15 @@ and the WME CSS-variable theming are borrowed from the Croatian WMS layers scrip
   // files load first and the ward KMLs (up to ~0.5 MB each) last. Every pass ends by
   // pruning the layers that have drifted out of the viewport.
   async function updateNpGisViewportLayers() {
-    if (!npGisEnabled || npGisUpdateInFlight) return;
+    if (!npGisEnabled) return;
+    if (npGisUpdateInFlight) {
+      npGisUpdatePending = true;
+      return;
+    }
     npGisUpdateInFlight = true;
+    npGisUpdatePending = false;
 
-    var viewport = lmcViewportBbox();
+    var viewport = await lmcViewportBbox();
     try {
       if (!viewport) {
         setNpGisStatus('Waiting for the map…');
@@ -2578,7 +2769,7 @@ and the WME CSS-variable theming are borrowed from the Croatian WMS layers scrip
 
       var zoom = 0;
       try {
-        zoom = wmeSDK.Map.getZoomLevel();
+        zoom = await wmeSDK.Map.getZoomLevel();
       } catch (e) {
         // Assume the most permissive gate rather than blocking every level.
         zoom = NP_GIS_LEVEL_MIN_ZOOM.ward;
@@ -2750,6 +2941,10 @@ and the WME CSS-variable theming are borrowed from the Croatian WMS layers scrip
       setNpGisStatus('Error: ' + e.message);
     } finally {
       npGisUpdateInFlight = false;
+      if (npGisUpdatePending && npGisEnabled) {
+        npGisUpdatePending = false;
+        scheduleNpGisViewportUpdate();
+      }
     }
   }
 
@@ -2874,16 +3069,26 @@ and the WME CSS-variable theming are borrowed from the Croatian WMS layers scrip
     else if (!enabled) setNpGisStatus(NP_GIS_LEVEL_LABEL[level] + ' layers removed');
   }
 
-  // Removes every Nepal GIS ward layer of this group (its own "Clear" button). Unlike
-  // the LMC card's clear, this deliberately leaves unrelated feature layers alone.
+  // Removes every Nepal GIS layer of this group (its own "Clear" button), deliberately
+  // leaving Lalitpur HN (LMC_Ward_*) and any other unrelated feature layers alone.
   async function clearNpGisLayers() {
-    var names = Array.from(npGisActiveLayers.keys());
+    var prefixes = Object.keys(NP_GIS_LEVEL_PREFIX).map(function (level) {
+      return NP_GIS_LEVEL_PREFIX[level];
+    });
+    var nameSet = new Set(npGisActiveLayers.keys());
+    loadedGeoJSONLayers.forEach(function (info) {
+      if (!info || typeof info.name !== 'string') return;
+      if (prefixes.some(function (prefix) { return info.name.indexOf(prefix) === 0; })) {
+        nameSet.add(info.name);
+      }
+    });
+    var names = Array.from(nameSet);
     for (var i = 0; i < names.length; i++) {
       await removeNpGisLayer(names[i]);
     }
     setNpGisStatus(names.length > 0 ? 'Cleared ' + names.length + ' layer(s)' : 'Nothing to clear');
     if (names.length > 0) {
-      WazeToastr.Alerts.success(scriptName, 'Removed ' + names.length + ' layer(s)', false, false, 2000);
+      WazeToastr.Alerts.success(scriptName, 'Removed ' + names.length + ' Nepal GIS layer(s)', false, false, 2000);
     }
   }
 
@@ -3075,9 +3280,21 @@ and the WME CSS-variable theming are borrowed from the Croatian WMS layers scrip
     return isFinite(lon) && isFinite(lat) ? record : null;
   }
 
+  // Serializes build/remove/visibility mutations on CLOSURE_LAYER_NAME so rapid checkbox
+  // toggles cannot interleave awaits and orphan the layer or trigger InvalidStateError.
+  var _closureLayerOpChain = Promise.resolve();
+  function enqueueClosureLayerOp(task) {
+    _closureLayerOpChain = _closureLayerOpChain.then(task, task).catch(function (e) {
+      console.warn(scriptName + ': closure layer operation failed', e);
+    });
+    return _closureLayerOpChain;
+  }
+
   /** Creates the marker layer and puts the features on it. */
   function buildClosureLayer(features) {
-    wmeSDK.Map.addLayer({
+    return enqueueClosureLayerOp(async function () {
+      if (!closureEnabled || closureLayerBuilt) return;
+      await wmeSDK.Map.addLayer({
       layerName: CLOSURE_LAYER_NAME,
       zIndexing: true,
       styleContext: {
@@ -3110,18 +3327,21 @@ and the WME CSS-variable theming are borrowed from the Croatian WMS layers scrip
         },
       ],
     });
+      // Mark built immediately after addLayer succeeds so any subsequent teardown knows it exists.
+      closureLayerBuilt = true;
 
     if (features.length > 0) {
-      wmeSDK.Map.dangerouslyAddFeaturesToLayerWithoutValidation({ features: features, layerName: CLOSURE_LAYER_NAME });
+        await wmeSDK.Map.dangerouslyAddFeaturesToLayerWithoutValidation({ features: features, layerName: CLOSURE_LAYER_NAME });
     }
-    wmeSDK.Map.setLayerZIndex({ layerName: CLOSURE_LAYER_NAME, zIndex: ZIndexes.popup + 20 });
-    wmeSDK.Map.setLayerVisibility({ layerName: CLOSURE_LAYER_NAME, visibility: !!masterLayerToggleOn });
+      await wmeSDK.Map.setLayerZIndex({ layerName: CLOSURE_LAYER_NAME, zIndex: ZIndexes.popup + 20 });
+      await wmeSDK.Map.setLayerVisibility({ layerName: CLOSURE_LAYER_NAME, visibility: !!closureEnabled && !!masterLayerToggleOn });
     // Turns on wme-layer-feature-clicked / -mouse-enter / -mouse-leave for this layer only.
     wmeSDK.Events.trackLayerEvents({ layerName: CLOSURE_LAYER_NAME });
-    closureLayerBuilt = true;
+    });
   }
 
   function removeClosureLayer() {
+    return enqueueClosureLayerOp(async function () {
     if (!closureLayerBuilt) return;
     try {
       wmeSDK.Events.stopLayerEventsTracking({ layerName: CLOSURE_LAYER_NAME });
@@ -3129,27 +3349,30 @@ and the WME CSS-variable theming are borrowed from the Croatian WMS layers scrip
       // never tracked - nothing to stop
     }
     try {
-      wmeSDK.Map.removeAllFeaturesFromLayer({ layerName: CLOSURE_LAYER_NAME });
+        await wmeSDK.Map.removeAllFeaturesFromLayer({ layerName: CLOSURE_LAYER_NAME });
     } catch (e) {
       // already empty
     }
     try {
-      wmeSDK.Map.removeLayer({ layerName: CLOSURE_LAYER_NAME });
+        await wmeSDK.Map.removeLayer({ layerName: CLOSURE_LAYER_NAME });
     } catch (e) {
       if (!(wmeSDK.Errors && e instanceof wmeSDK.Errors.InvalidStateError)) {
         console.warn(scriptName + ': could not remove the closure layer', e);
       }
     }
     closureLayerBuilt = false;
+    });
   }
 
   // The closure layer also follows the script's master layer-switcher checkbox, so that
   // one checkbox keeps owning every layer the script draws.
   function syncClosureLayerVisibility() {
+    return enqueueClosureLayerOp(async function () {
     if (!closureLayerBuilt) return;
-    wmeSDK.Map.setLayerVisibility({
+      await wmeSDK.Map.setLayerVisibility({
       layerName: CLOSURE_LAYER_NAME,
       visibility: !!closureEnabled && !!masterLayerToggleOn,
+      });
     });
   }
 
@@ -3190,18 +3413,18 @@ and the WME CSS-variable theming are borrowed from the Croatian WMS layers scrip
 
   // Shows or hides the markers. The feed is fetched once and kept, so switching the layer
   // off and on again costs no request - the card's Refresh button is the explicit re-fetch.
-  function setClosureLayerEnabled(enabled) {
+  async function setClosureLayerEnabled(enabled) {
     closureEnabled = !!enabled;
     saveClosureState();
 
     if (!closureEnabled) {
-      removeClosureLayer();
+      await removeClosureLayer();
       setClosureStatus('Hidden' + (closureFeed ? ' - ' + closureCountText() + ' kept' : ''));
       return;
     }
 
     if (closureFeed) {
-      buildClosureLayer(closureFeed.features);
+      await buildClosureLayer(closureFeed.features);
       setClosureStatus(closureShowingText());
       return;
     }
@@ -3213,12 +3436,12 @@ and the WME CSS-variable theming are borrowed from the Croatian WMS layers scrip
     if (closureFetchPromise) return closureFetchPromise; // one request, however many triggers
     setClosureStatus('Loading closures\u2026');
     closureFetchPromise = fetchClosureFeed()
-      .then(function (data) {
+      .then(async function (data) {
         closureFeed = data;
         closureLastUpdated = Date.now();
         if (!closureEnabled) return;
-        removeClosureLayer();
-        buildClosureLayer(data.features);
+        await removeClosureLayer();
+        await buildClosureLayer(data.features);
         setClosureStatus(closureShowingText());
       })
       .catch(function (e) {
@@ -3274,10 +3497,10 @@ and the WME CSS-variable theming are borrowed from the Croatian WMS layers scrip
 
   // Draw a geometry change: the feature objects are ours, so they can be removed
   // and re-added (the SDK has no "move feature" call).
-  function redrawGeoJsonLayer(info) {
+  async function redrawGeoJsonLayer(info) {
     try {
-      wmeSDK.Map.removeAllFeaturesFromLayer({ layerName: info.name });
-      wmeSDK.Map.dangerouslyAddFeaturesToLayerWithoutValidation({ features: info.sdkFeatures, layerName: info.name });
+      await wmeSDK.Map.removeAllFeaturesFromLayer({ layerName: info.name });
+      await wmeSDK.Map.dangerouslyAddFeaturesToLayerWithoutValidation({ features: info.sdkFeatures, layerName: info.name });
     } catch (e) {
       console.error(`${scriptName}: could not re-render layer ${info.name}`, e);
     }
@@ -3286,7 +3509,7 @@ and the WME CSS-variable theming are borrowed from the Croatian WMS layers scrip
   // Helper: shift a GeoJSON layer. `layerName` and `dist` come from the shared shift
   // pad in the "Layer tools" card (the same pad also drives the WMS layers), which is
   // why nothing is read from a dropdown here any more.
-  function shiftGeoJsonLayer(direction, layerName, dist) {
+  async function shiftGeoJsonLayer(direction, layerName, dist) {
     if (!layerName || !dist) {
       WazeToastr.Alerts.warning('Selection Required', 'Please select a layer and enter a shift distance.', false, false, 2000);
       return;
@@ -3343,7 +3566,7 @@ and the WME CSS-variable theming are borrowed from the Croatian WMS layers scrip
     const dLat = dy / metersPerDegreeLat;
 
     // Shift all paired layers together
-    layersToShift.forEach(info => {
+    for (const info of layersToShift) {
       const shiftLayerName = info.name;
       
       // Offset is kept in degrees so Reset can undo it exactly
@@ -3353,12 +3576,19 @@ and the WME CSS-variable theming are borrowed from the Croatian WMS layers scrip
       geoJsonLayerOffsets[shiftLayerName].x += dLon;
       geoJsonLayerOffsets[shiftLayerName].y += dLat;
 
-      // No geometry.move() in the SDK - translate the coordinates and re-window. A
-      // plain redraw would put every feature back, undoing the view windowing.
+      // No geometry.move() in the SDK - translate the coordinates, then clear and re-add.
+      // With the view filter on, windowLayerFeatures() diffs by feature id only, so we must
+      // clear the layer and its cached window ids first so in-view features actually re-render
+      // at their shifted coordinates (while still keeping off-screen features off the layer).
       translateGeoJsonFeatures(info.sdkFeatures, dLon, dLat);
-      if (lmcViewFilterEnabled) windowLayerFeatures(info, true);
-      else redrawGeoJsonLayer(info);
-    });
+      if (lmcViewFilterEnabled) {
+        await wmeSDK.Map.removeAllFeaturesFromLayer({ layerName: info.name });
+        lmcLayerWindows[info.name] = { box: null, ids: {} };
+        await windowLayerFeatures(info, true);
+      } else {
+        await redrawGeoJsonLayer(info);
+      }
+    }
 
     const shiftMsg = layersToShift.length > 1 
       ? `Ward ${wardNo} layers shifted ${dist} meters ${direction}`
@@ -3367,7 +3597,7 @@ and the WME CSS-variable theming are borrowed from the Croatian WMS layers scrip
   }
 
   // Helper: reset a GeoJSON layer's shift (same shared-pad call style as above).
-  function resetGeoJsonShift(layerName) {
+  async function resetGeoJsonShift(layerName) {
     if (!layerName) {
       WazeToastr.Alerts.warning('Selection Required', 'Please select a layer to reset.', false, false, 2000);
       return;
@@ -3391,7 +3621,7 @@ and the WME CSS-variable theming are borrowed from the Croatian WMS layers scrip
     }
 
     let hasOffset = false;
-    layersToReset.forEach(info => {
+    for (const info of layersToReset) {
       const resetLayerName = info.name;
       const offset = geoJsonLayerOffsets[resetLayerName];
 
@@ -3403,11 +3633,17 @@ and the WME CSS-variable theming are borrowed from the Croatian WMS layers scrip
         // Reset offset
         geoJsonLayerOffsets[resetLayerName] = { x: 0, y: 0 };
 
-        // Re-window (or re-render the whole layer when the view filter is off)
-        if (lmcViewFilterEnabled) windowLayerFeatures(info, true);
-        else redrawGeoJsonLayer(info);
+        // Clear and re-window (or re-render the whole layer when the view filter is off)
+        // so in-view features actually move back to their original coordinates.
+        if (lmcViewFilterEnabled) {
+          await wmeSDK.Map.removeAllFeaturesFromLayer({ layerName: info.name });
+          lmcLayerWindows[info.name] = { box: null, ids: {} };
+          await windowLayerFeatures(info, true);
+        } else {
+          await redrawGeoJsonLayer(info);
       }
-    });
+      }
+    }
 
     if (hasOffset) {
       const resetMsg = layersToReset.length > 1
@@ -3655,9 +3891,10 @@ and the WME CSS-variable theming are borrowed from the Croatian WMS layers scrip
 
     // --- Layer switcher: ONE master checkbox for the whole script; the individual
     //     layers live in the script's own sidebar tab (Croatian WMS pattern) ---
+    await refreshMapCenterLat();
     masterLayerToggleOn = loadMasterToggleState();
     restoreLayerTogglerStates(); // only loads the per-layer checkbox state
-    registerMasterLayerCheckbox();
+    await registerMasterLayerCheckbox();
 
     // Fired by the SDK when the user toggles the master checkbox.
     wmeSDK.Events.on({
@@ -3672,7 +3909,7 @@ and the WME CSS-variable theming are borrowed from the Croatian WMS layers scrip
 
     // --- SDK keyboard shortcuts (one per layer toggler) ---
     migrateLegacyShortcuts();
-    initializeSDKShortcuts();
+    await initializeSDKShortcuts();
     startShortcutKeySync();
     /*********************  start of popup code ***************************/
     // --- WMS GetFeatureInfo popup for SSRN Pavement Layer ---
@@ -3772,26 +4009,69 @@ and the WME CSS-variable theming are borrowed from the Croatian WMS layers scrip
       return visible;
     }
 
-    // Helper: build GetFeatureInfo URL for any supported WMS layer
-    function buildGetFeatureInfoUrl(service, queryLayer, evt, cqlFilter = null) {
+    // Helper: build GetFeatureInfo URL for any supported WMS layer (supports both EPSG:3857 and EPSG:4326,
+    // both WMS 1.1.1 [SRS/X/Y, lon-lat BBOX] and WMS 1.3.0 [CRS/I/J, lat-lon BBOX for EPSG:4326],
+    // and any active WMS shift offset stored in wmsLayerOffsets).
+    async function buildGetFeatureInfoUrl(service, queryLayer, evt, cqlFilter = null, layer = null) {
       const wmsUrl = service.url;
       // getMapExtent() returns [west, south, east, north] in WGS84 degrees
-      const extent = wmeSDK.Map.getMapExtent();
-      // Convert WGS84 degrees → EPSG:3857 (Web Mercator) meters
-      const toMercX = (lon) => lon * 20037508.34 / 180;
-      const toMercY = (lat) => Math.log(Math.tan((90 + lat) * Math.PI / 360)) * 6378137;
-      const bboxLeft = toMercX(extent[0]);
-      const bboxRight = toMercX(extent[2]);
-      const bboxBottom = toMercY(extent[1]);
-      const bboxTop = toMercY(extent[3]);
-      const mapEl = wmeSDK.Map.getMapViewportElement();
+      const extent = await wmeSDK.Map.getMapExtent();
+      const mapEl = await wmeSDK.Map.getMapViewportElement();
       const width = mapEl.offsetWidth;
       const height = mapEl.offsetHeight;
-      // Derive I/J from geographic click position relative to BBOX (avoids pixel coord system mismatch)
+
+      const is4326 = service.type === 'WMS_4326' || service.crs === 'EPSG:4326';
+      const crs = is4326 ? 'EPSG:4326' : 'EPSG:3857';
+      const version = service.version || (is4326 ? '1.1.1' : '1.3.0');
+      const isV13 = String(version).startsWith('1.3');
+      const rawOffset = layer && wmsLayerOffsets ? wmsLayerOffsets[layer.name] : null;
+      const hasOffset = !!(rawOffset && (rawOffset.x || rawOffset.y));
+
+      let bbox;
+      let x;
+      let y;
+      if (is4326) {
+        let [west, south, east, north] = extent;
+        // Derive screen pixel from unshifted click vs viewport first, then shift BBOX just like
+        // patchWMSLayerGetURL so the queried point lines up with the shifted tile on screen.
+        x = Math.round(((evt.lon - west) / (east - west)) * width);
+        y = Math.round(((north - evt.lat) / (north - south)) * height);
+        if (hasOffset) {
+          const per = wmsMetersPerDegree();
+          const offLon = wmsMapIs4326() ? rawOffset.x : rawOffset.x / per.lon;
+          const offLat = wmsMapIs4326() ? rawOffset.y : rawOffset.y / per.lat;
+          west += offLon;
+          east += offLon;
+          south += offLat;
+          north += offLat;
+        }
+        // WMS 1.3.0 + EPSG:4326 uses lat,lon axis order; WMS 1.1.1 uses lon,lat.
+        bbox = isV13
+          ? `${south},${west},${north},${east}`
+          : `${west},${south},${east},${north}`;
+      } else {
+        // Convert WGS84 degrees -> EPSG:3857 (Web Mercator) meters
+        const toMercX = (lon) => (lon * 20037508.34) / 180;
+        const toMercY = (lat) => Math.log(Math.tan(((90 + lat) * Math.PI) / 360)) * 6378137;
+        let bboxLeft = toMercX(extent[0]);
+        let bboxRight = toMercX(extent[2]);
+        let bboxBottom = toMercY(extent[1]);
+        let bboxTop = toMercY(extent[3]);
       const clickMercX = toMercX(evt.lon);
       const clickMercY = toMercY(evt.lat);
-      const x = Math.round((clickMercX - bboxLeft) / (bboxRight - bboxLeft) * width);
-      const y = Math.round((bboxTop - clickMercY) / (bboxTop - bboxBottom) * height);
+        x = Math.round(((clickMercX - bboxLeft) / (bboxRight - bboxLeft)) * width);
+        y = Math.round(((bboxTop - clickMercY) / (bboxTop - bboxBottom)) * height);
+        if (hasOffset) {
+          const per = wmsMetersPerDegree();
+          const offX = wmsMapIs4326() ? rawOffset.x * per.lon : rawOffset.x;
+          const offY = wmsMapIs4326() ? rawOffset.y * per.lat : rawOffset.y;
+          bboxLeft += offX;
+          bboxRight += offX;
+          bboxBottom += offY;
+          bboxTop += offY;
+        }
+        bbox = `${bboxLeft},${bboxBottom},${bboxRight},${bboxTop}`;
+      }
 
       // Handle CQL filters - priority: parameter > service URL
       let cql = '';
@@ -3806,11 +4086,6 @@ and the WME CSS-variable theming are borrowed from the Croatian WMS layers scrip
         }
       }
 
-      // Determine CRS: use map.projection or fallback to EPSG:3857
-      let crs = 'EPSG:3857';
-      if (map.projection && (map.projection === 'EPSG:4326' || map.projection === 'EPSG:3857')) {
-        crs = map.projection;
-      }
       // Optionally add FEATURE_COUNT if present in service config
       let featureCount = '';
       if (service.featureCount) {
@@ -3818,7 +4093,7 @@ and the WME CSS-variable theming are borrowed from the Croatian WMS layers scrip
       }
       const params = [
         'SERVICE=WMS',
-        'VERSION=1.3.0',
+        'VERSION=' + version,
         'REQUEST=GetFeatureInfo',
         'FORMAT=image/png',
         'TRANSPARENT=true',
@@ -3829,12 +4104,12 @@ and the WME CSS-variable theming are borrowed from the Croatian WMS layers scrip
         'STYLES=',
         'TILED=true',
         'buffer=10',
-        'CRS=' + crs,
+        (isV13 ? 'CRS=' : 'SRS=') + crs,
         'WIDTH=' + width,
         'HEIGHT=' + height,
-        'BBOX=' + bboxLeft + ',' + bboxBottom + ',' + bboxRight + ',' + bboxTop,
-        'I=' + x,
-        'J=' + y,
+        'BBOX=' + bbox,
+        (isV13 ? 'I=' : 'X=') + x,
+        (isV13 ? 'J=' : 'Y=') + y,
         featureCount,
       ].filter(Boolean);
 
@@ -3848,7 +4123,7 @@ and the WME CSS-variable theming are borrowed from the Croatian WMS layers scrip
     // Helper: place a popup so it always stays fully inside the visible viewport.
     // Popups use position:fixed, so their left/top are the same screen pixels
     // that wmeSDK.Map.getPixelFromLonLat() returns - no page overflow possible.
-    function positionPopupInViewport(popup, lonLat, offsetX) {
+    async function positionPopupInViewport(popup, lonLat, offsetX) {
       const MARGIN = 8;
       // The GalliMap viewer owns its own overflow (the panorama must not scroll) and,
       // once the user has dragged it, owns its own position - re-anchoring it on every
@@ -3865,7 +4140,7 @@ and the WME CSS-variable theming are borrowed from the Croatian WMS layers scrip
       popup.style.display = 'block';
       popup.style.visibility = 'hidden';
 
-      const px = wmeSDK.Map.getPixelFromLonLat({ lonLat: { lon: lonLat.lon, lat: lonLat.lat } });
+      const px = await wmeSDK.Map.getPixelFromLonLat({ lonLat: { lon: lonLat.lon, lat: lonLat.lat } });
       const width = popup.offsetWidth;
       const height = popup.offsetHeight;
       const maxLeft = Math.max(MARGIN, window.innerWidth - width - MARGIN);
@@ -3946,12 +4221,24 @@ and the WME CSS-variable theming are borrowed from the Croatian WMS layers scrip
       return null;
     }
 
+    // Serializes pin layer add/move/remove/visibility calls so startup restore, rapid
+    // checkbox flips, and Alt-clicks can never race on Map.addLayer(GALLIMAP_PIN_LAYER).
+    var _galliPinOpChain = Promise.resolve();
+    function enqueueGalliPinOp(task) {
+      _galliPinOpChain = _galliPinOpChain.then(task, task).catch(function (e) {
+        console.warn(scriptName + ': GalliMap pin operation failed', e);
+      });
+      return _galliPinOpChain;
+    }
+
     /** Draws the pin at the given point (or moves the existing one). */
     function galliMapPinSetPosition(lonLat) {
-      _galliMapPinLonLat = { lon: Number(lonLat.lon), lat: Number(lonLat.lat) };
-      npwSaveJson(GALLIMAP_PIN_STORAGE_KEY, _galliMapPinLonLat);
+      var nextPoint = { lon: Number(lonLat.lon), lat: Number(lonLat.lat) };
+      _galliMapPinLonLat = nextPoint;
+      npwSaveJson(GALLIMAP_PIN_STORAGE_KEY, nextPoint);
+      return enqueueGalliPinOp(async function () {
       if (!_galliMapPinBuilt) {
-        wmeSDK.Map.addLayer({
+          await wmeSDK.Map.addLayer({
           layerName: GALLIMAP_PIN_LAYER,
           zIndexing: true,
           styleRules: [
@@ -3969,50 +4256,62 @@ and the WME CSS-variable theming are borrowed from the Croatian WMS layers scrip
             },
           ],
         });
+          _galliMapPinBuilt = true;
         wmeSDK.Events.trackLayerEvents({ layerName: GALLIMAP_PIN_LAYER });
-        _galliMapPinBuilt = true;
       }
-      wmeSDK.Map.removeAllFeaturesFromLayer({ layerName: GALLIMAP_PIN_LAYER });
-      wmeSDK.Map.addFeatureToLayer({
+        await wmeSDK.Map.removeAllFeaturesFromLayer({ layerName: GALLIMAP_PIN_LAYER });
+        await wmeSDK.Map.addFeatureToLayer({
         layerName: GALLIMAP_PIN_LAYER,
         feature: {
           id: 'gallimap-pin',
           type: 'Feature',
-          geometry: { type: 'Point', coordinates: [_galliMapPinLonLat.lon, _galliMapPinLonLat.lat] },
+            geometry: { type: 'Point', coordinates: [nextPoint.lon, nextPoint.lat] },
           properties: {},
         },
       });
       try {
-        wmeSDK.Map.setLayerZIndex({ layerName: GALLIMAP_PIN_LAYER, zIndex: ZIndexes.popup + 30 });
+          await wmeSDK.Map.setLayerZIndex({ layerName: GALLIMAP_PIN_LAYER, zIndex: ZIndexes.popup + 30 });
       } catch (e) {
         // zIndexing not supported for this layer - not fatal.
       }
       // Respect the master layer checkbox on creation, so a pin added while the master
       // switch is off does not appear until that switch is turned on.
-      syncGalliMapPinVisibility();
+        try {
+          await wmeSDK.Map.setLayerVisibility({
+            layerName: GALLIMAP_PIN_LAYER,
+            visibility: !!masterLayerToggleOn && galliMapEnabled(),
+          });
+        } catch (e) {
+          // Layer not present yet - nothing to sync.
+        }
+      });
     }
 
     /** Removes the pin layer entirely. */
     function galliMapPinRemove() {
+      return enqueueGalliPinOp(async function () {
       if (!_galliMapPinBuilt) return;
       try { wmeSDK.Events.stopLayerEventsTracking({ layerName: GALLIMAP_PIN_LAYER }); } catch (e) { /* never tracked */ }
-      try { wmeSDK.Map.removeLayer({ layerName: GALLIMAP_PIN_LAYER }); } catch (e) { /* already gone */ }
+        try { await wmeSDK.Map.removeLayer({ layerName: GALLIMAP_PIN_LAYER }); } catch (e) { /* already gone */ }
       _galliMapPinBuilt = false;
+      });
     }
 
     // The pin is hidden when either the script's master layer-switcher checkbox is off
     // (like every other layer the script draws) or the GalliMap feature itself is
     // switched off.
     function syncGalliMapPinVisibility() {
+      return enqueueGalliPinOp(async function () {
       if (!_galliMapPinBuilt) return;
       try {
-        wmeSDK.Map.setLayerVisibility({
+          await wmeSDK.Map.setLayerVisibility({
           layerName: GALLIMAP_PIN_LAYER,
           visibility: !!masterLayerToggleOn && galliMapEnabled(),
         });
       } catch (e) {
         // Layer not present yet - nothing to sync.
       }
+      });
     }
     // Publish it for syncAllTogglerVisibility, which is declared outside init() and
     // therefore cannot reference this function directly.
@@ -4052,13 +4351,56 @@ and the WME CSS-variable theming are borrowed from the Croatian WMS layers scrip
     // outside the page CSP), turned into a blob: URL (img-src permits blob:) and loaded
     // into an <img>; Pannellum receives that already-loaded image via `dynamic` mode and
     // uploads it to the texture directly, with no XHR of its own.
-    var _galliMapImageCache = {}; // panorama URL -> loaded HTMLImageElement
+    // Keep ONLY the currently displayed decoded <img> + blob URL in RAM (~30-60 MB RGBA),
+    // while compressed JPEG Blobs are cached on disk in IndexedDB 3 (NepaliWMSGisCache /
+    // 'panoramas', durability: 'relaxed', capped at 20 entries). Switching or closing the
+    // viewer revokes the previous blob URL so RAM stays bounded across long sessions.
+    var _galliMapActiveUrl = null;
+    var _galliMapActiveImg = null;
+    var _galliMapActiveBlobUrl = null;
+
+    function releaseActiveGalliMapImage() {
+      if (_galliMapActiveBlobUrl) {
+        try {
+          URL.revokeObjectURL(_galliMapActiveBlobUrl);
+        } catch (e) {
+          // ignore
+        }
+        _galliMapActiveBlobUrl = null;
+      }
+      _galliMapActiveImg = null;
+      _galliMapActiveUrl = null;
+    }
+
+    function decodeGalliMapBlob(url, blob, callback) {
+      var objectUrl = URL.createObjectURL(blob);
+      var img = new Image();
+      img.onload = function () {
+        if (_galliMapActiveBlobUrl && _galliMapActiveBlobUrl !== objectUrl) {
+          try { URL.revokeObjectURL(_galliMapActiveBlobUrl); } catch (e) { /* ignore */ }
+        }
+        _galliMapActiveUrl = url;
+        _galliMapActiveImg = img;
+        _galliMapActiveBlobUrl = objectUrl;
+        callback(img, null);
+      };
+      img.onerror = function () {
+        try { URL.revokeObjectURL(objectUrl); } catch (e) { /* ignore */ }
+        callback(null, new Error('GalliMap image could not be decoded'));
+      };
+      img.src = objectUrl; // img-src allows blob:, so this load is not blocked
+    }
 
     // @param {string} url the panorama JPEG URL
     // @param {Function} callback callback(img|null, error|null)
     function loadGalliMapImage(url, callback) {
-      if (_galliMapImageCache[url]) {
-        callback(_galliMapImageCache[url], null);
+      if (_galliMapActiveUrl === url && _galliMapActiveImg) {
+        callback(_galliMapActiveImg, null);
+        return;
+      }
+      idbCacheGet(PANO_CACHE_STORE, url, PANO_CACHE_TTL_MS).then(function (cached) {
+        if (cached && cached.blob instanceof Blob && cached.blob.size > 0) {
+          decodeGalliMapBlob(url, cached.blob, callback);
         return;
       }
       GM_xmlhttpRequest({
@@ -4074,17 +4416,9 @@ and the WME CSS-variable theming are borrowed from the Croatian WMS layers scrip
             return;
           }
           var blob = data instanceof Blob ? data : new Blob([data], { type: 'image/jpeg' });
-          var objectUrl = URL.createObjectURL(blob);
-          var img = new Image();
-          img.onload = function () {
-            _galliMapImageCache[url] = img;
-            callback(img, null);
-          };
-          img.onerror = function () {
-            URL.revokeObjectURL(objectUrl);
-            callback(null, new Error('GalliMap image could not be decoded'));
-          };
-          img.src = objectUrl; // img-src allows blob:, so this load is not blocked
+            // Cache compressed JPEG Blob in IndexedDB 3 (relaxed durability, FIFO capped).
+            idbCachePut(PANO_CACHE_STORE, { key: url, ts: Date.now(), blob: blob }, PANO_CACHE_MAX_ENTRIES);
+            decodeGalliMapBlob(url, blob, callback);
         },
         onerror: function () {
           callback(null, new Error('GalliMap image network error'));
@@ -4092,6 +4426,7 @@ and the WME CSS-variable theming are borrowed from the Croatian WMS layers scrip
         ontimeout: function () {
           callback(null, new Error('GalliMap image request timeout'));
         },
+        });
       });
     }
 
@@ -4446,7 +4781,7 @@ and the WME CSS-variable theming are borrowed from the Croatian WMS layers scrip
       positionPopupInViewport(popup, lonLat, 10);
     }
 
-    /** Hides the viewer and releases its WebGL context. */
+    /** Hides the viewer and releases its WebGL context and active decoded panorama bitmap. */
     function hideGalliMap360Viewer() {
       var popup = document.getElementById(GALLIMAP_VIEWER_ID);
       if (popup) popup.style.display = 'none';
@@ -4459,6 +4794,7 @@ and the WME CSS-variable theming are borrowed from the Croatian WMS layers scrip
         _galliMapViewer = null;
         _galliMapViewerUrl = null;
       }
+      releaseActiveGalliMapImage();
     }
 
     // Looks up the capture nearest `point` and shows it. The panorama is anchored at
@@ -4554,51 +4890,6 @@ and the WME CSS-variable theming are borrowed from the Croatian WMS layers scrip
       };
     }
 
-    // Helper: show popup at pixel position with content (custom HTML popup), unique per layer
-    function showWMSPopupAtPixelForLayer(lonLat, html, layerKey) {
-      let popupId = 'wms-info-popup-' + layerKey;
-      let popup = document.getElementById(popupId);
-      if (!popup) {
-        popup = document.createElement('div');
-        popup.id = popupId;
-        popup.style.position = 'fixed';
-        popup.style.zIndex = 9999;
-        // WME CSS variables keep the popup readable in both light and dark themes.
-        popup.style.background = 'var(--background_default, #fff)';
-        popup.style.color = 'var(--content_default, #333)';
-        popup.style.border = '2px solid var(--hairline, #999)';
-        popup.style.borderRadius = '8px';
-        popup.style.boxShadow = '0 2px 8px rgba(0,0,0,0.3)';
-        popup.style.padding = '10px 14px 10px 10px';
-        popup.style.minWidth = '220px';
-        popup.style.maxWidth = '350px';
-        popup.style.pointerEvents = 'auto';
-        popup.style.fontSize = '11px';
-        popup.style.fontFamily = 'inherit';
-        popup.style.display = 'block';
-        popup.innerHTML = '';
-        document.body.appendChild(popup);
-      }
-      // Add close button and table styling
-      popup.innerHTML = `
-        <a href="#" id="${popupId}-close" style="position:absolute;top:2px;right:4px;font-size:20px;text-decoration:none;color: #ff0000;">&times;</a>
-        <style>
-          #${popupId} table { border-collapse: collapse; width: 100%; margin-top: 8px; font-size: 11px; }
-          #${popupId} th, #${popupId} td { border: 1px solid var(--hairline, #ccc); padding: 2px 6px; text-align: left; font-size: 11px; }
-          #${popupId} th { background: rgba(128, 128, 128, 0.18); font-weight: bold; font-size: 11px; }
-          #${popupId} tr.alert-success th { background: #8BC34A; color: #1b1b1b; font-weight: 700; text-align: center; font-size: 11px; }
-        </style>
-        ${html}
-      `;
-      // Offset each popup horizontally so they don't overlap, then clamp to viewport.
-      const offsetX = 10 + 260 * ['wms_PL2023', 'wms_PRTMP_PH', 'wms_PRTMP_PR'].indexOf(layerKey);
-      positionPopupInViewport(popup, lonLat, offsetX);
-      // Close handler
-      document.getElementById(`${popupId}-close`).onclick = function (e) {
-        e.preventDefault();
-        popup.style.display = 'none';
-      };
-    }
     // Helper: format feature info for popup based on type
     function formatFeatureInfo(type, feature) {
       // Define field sets and titles for each type
@@ -4787,7 +5078,7 @@ and the WME CSS-variable theming are borrowed from the Croatian WMS layers scrip
       let layerTitle = feature.layerName; // || (typeof config.title === 'function' ? config.title(feature) : config.title);
 
       let html = '<table class="link-table"><tbody>';
-      html += `<tr class="alert-success text-center"><th colspan="2">${layerTitle}</th></tr>`;
+      html += `<tr class="alert-success text-center"><th colspan="2">${escapeHtml(layerTitle)}</th></tr>`;
       for (const [key, label, mode] of config.fields) {
         let value = '';
         if (Array.isArray(key)) {
@@ -4810,10 +5101,11 @@ and the WME CSS-variable theming are borrowed from the Croatian WMS layers scrip
         if (label === null) {
           // Render as photo (value is a relative path appended to the base URL)
           if (value) {
-            html += `<tr><td colspan="2" style="text-align:center;padding:4px 0;"><img src="https://hncdsg2.softavi.com/uploads/${value}" style="max-width:100%;border-radius:4px;" onerror="this.style.display='none'"></td></tr>`;
+            const safePhotoUrl = escapeHtml('https://hncdsg2.softavi.com/uploads/' + encodeURI(String(value).replace(/^\/+/, '')));
+            html += `<tr><td colspan="2" style="text-align:center;padding:4px 0;"><img src="${safePhotoUrl}" style="max-width:100%;border-radius:4px;" onerror="this.style.display='none'"></td></tr>`;
           }
         } else {
-        html += `<tr><td>${label}: </td><td>${value}</td></tr>`;
+          html += `<tr><td>${escapeHtml(label)}: </td><td>${escapeHtml(value)}</td></tr>`;
         }
       }
       html += '</tbody></table>';
@@ -4821,7 +5113,7 @@ and the WME CSS-variable theming are borrowed from the Croatian WMS layers scrip
     }
 
     // Map click handler
-    wmeSDK.Events.on({ eventName: 'wme-map-mouse-click', eventHandler: function (evt) {
+    wmeSDK.Events.on({ eventName: 'wme-map-mouse-click', eventHandler: async function (evt) {
       // Alt-click belongs to the GalliMap 360 lookup (see the GalliMap card); skip the WMS
       // GetFeatureInfo popup so the two do not both open on one gesture.
       var nativeClick = window.__npwLastMapMouseEvent || null;
@@ -4835,33 +5127,60 @@ and the WME CSS-variable theming are borrowed from the Croatian WMS layers scrip
       let responses = 0;
       let foundFeatures = [];
       let total = visibleLayers.length;
+      const finishRequest = function () {
+        responses++;
+        if (responses === total && foundFeatures.length > 0) {
+          // Show all found features in one popup at the click location
+          let html = foundFeatures.map((f) => f.info.formatFn(f.feature)).join('<hr style="margin:6px 0;">');
+          showWMSPopupAtPixel({ lon: evt.lon, lat: evt.lat }, html);
+          console.log('[WMS] Popup shown for features:', foundFeatures);
+        }
+      };
       for (const info of visibleLayers) {
-        const url = buildGetFeatureInfoUrl(info.service, info.queryLayer, evt, info.cqlFilter);
+        const url = await buildGetFeatureInfoUrl(info.service, info.queryLayer, evt, info.cqlFilter, info.layer);
         console.log(`[WMS] GetFeatureInfo URL for ${info.key}:`, url);
         GM_xmlhttpRequest({
           method: 'GET',
           url: url,
           headers: { Accept: 'application/json' },
+          timeout: 15000,
           onload: function (response) {
-            responses++;
             try {
               const data = JSON.parse(response.responseText);
               console.log(`[WMS] GetFeatureInfo response for ${info.key}:`, data);
               if (data.features && data.features.length > 0) {
-                // For combined layers, deduplicate features by name to avoid showing identical entries
+                // For combined layers, deduplicate identical entries without collapsing distinct
+                // features on layers whose schema does not carry name/hf_name/riv_name.
                 const uniqueFeatures = [];
-                const seenNames = new Set();
+                const seenKeys = new Set();
 
-                for (let feature of data.features) {
-                  // Use the facility name as the deduplication key
-                  const facilityName = feature.properties?.name || feature.properties?.hf_name || feature.properties?.riv_name || 'unnamed';
+                data.features.forEach(function (feature, idx) {
+                  const p = feature.properties || {};
+                  const dedupKey =
+                    feature.id ||
+                    p.name ||
+                    p.hf_name ||
+                    p.riv_name ||
+                    p.road_code ||
+                    p.road_name ||
+                    p.bridge_id ||
+                    p.bridge_no ||
+                    p.new_bridge_no ||
+                    p.bridge_name ||
+                    p.hh_number ||
+                    p.EngName ||
+                    p.health_fac ||
+                    p.loc_bod ||
+                    p.loc_name ||
+                    (p.gapa_napa ? p.gapa_napa + '_' + (p.new_ward_n || '') : '') ||
+                    ('feature_' + idx);
 
-                  if (!seenNames.has(facilityName)) {
-                    seenNames.add(facilityName);
+                  if (!seenKeys.has(dedupKey)) {
+                    seenKeys.add(dedupKey);
                     feature.layerName = info.displayName;
                     uniqueFeatures.push({ info, feature });
                   }
-                }
+                });
 
                 // Add all unique features to the foundFeatures array
                 foundFeatures.push(...uniqueFeatures);
@@ -4869,24 +5188,15 @@ and the WME CSS-variable theming are borrowed from the Croatian WMS layers scrip
             } catch (e) {
               console.error(`[WMS] Error parsing GetFeatureInfo response for ${info.key}:`, e);
             }
-            if (responses === total) {
-              if (foundFeatures.length > 0) {
-                // Show all found features in one popup at the click location
-                let html = foundFeatures.map((f) => f.info.formatFn(f.feature)).join('<hr style="margin:6px 0;">');
-                showWMSPopupAtPixel({ lon: evt.lon, lat: evt.lat }, html);
-                console.log('[WMS] Popup shown for features:', foundFeatures);
-              }
-            }
+            finishRequest();
           },
           onerror: function (err) {
-            responses++;
             console.error(`[WMS] GetFeatureInfo request failed for ${info.key}:`, err);
-            if (responses === total) {
-              if (foundFeatures.length > 0) {
-                let html = foundFeatures.map((f) => f.info.formatFn(f.feature)).join('<hr style="margin:6px 0;">');
-                showWMSPopupAtPixel({ lon: evt.lon, lat: evt.lat }, html);
-              }
-            }
+            finishRequest();
+          },
+          ontimeout: function () {
+            console.warn(`[WMS] GetFeatureInfo request timed out for ${info.key}`);
+            finishRequest();
           },
         });
       }
@@ -4960,7 +5270,9 @@ and the WME CSS-variable theming are borrowed from the Croatian WMS layers scrip
     });
     // Pick up a Street View pane that is already open when the script loads.
     try {
-      streetViewPanelVisible = wmeSDK.Map.isStreetViewActive();
+      streetViewPanelVisible = wmeSDK.StreetView?.isActive
+        ? await wmeSDK.StreetView.isActive()
+        : await wmeSDK.Map.isStreetViewActive();
       updateStreetViewOverlay();
     } catch (e) {
       // SDK not ready - the events above will drive it from here on.
@@ -5150,8 +5462,9 @@ and the WME CSS-variable theming are borrowed from the Croatian WMS layers scrip
     applyStoredAndPresetShifts();
 
     const { tabLabel, tabPane } = await wmeSDK.Sidebar.registerScriptTab();
-    tabLabel.innerText = 'GIS-NP';
-    tabLabel.title = scriptName;
+    const isBetabuild = /beta/i.test(scriptName);
+    tabLabel.textContent = isBetabuild ? 'GIS-NP🅱️' : 'GIS-NP';
+    tabLabel.title = `${scriptName} v${scriptVersion}`;
     tabLabel.id = 'sidepanel-wms';
 
     injectWmsPanelStyles();
@@ -5873,7 +6186,7 @@ and the WME CSS-variable theming are borrowed from the Croatian WMS layers scrip
     // (content travels the other way) while the GeoJSON engine translates feature
     // coordinates, and their direction tables are deliberately mirrored. Routing to
     // the two existing engines keeps both behaviours intact.
-    function shiftSelectedLayer(direction) {
+    async function shiftSelectedLayer(direction) {
       var target = selectedShiftTarget();
       var distInput = document.getElementById('WMSShiftDistance');
       var dist = distInput ? parseFloat(distInput.value) || 0 : 0;
@@ -5882,39 +6195,64 @@ and the WME CSS-variable theming are borrowed from the Croatian WMS layers scrip
         return;
       }
       if (target.type === 'geojson') {
-        shiftGeoJsonLayer(direction, target.name, dist);
+        await shiftGeoJsonLayer(direction, target.name, dist);
+        refreshWmsShiftStatus();
       } else {
         shiftLayer(direction, target.name, dist);
       }
     }
 
-    function resetSelectedLayerShift() {
+    async function resetSelectedLayerShift() {
       var target = selectedShiftTarget();
       if (!target) {
         WazeToastr.Alerts.warning('Selection Required', 'Please select a layer to reset.', false, false, 2000);
         return;
       }
       if (target.type === 'geojson') {
-        resetGeoJsonShift(target.name);
+        await resetGeoJsonShift(target.name);
+        refreshWmsShiftStatus();
       } else {
         resetWMSLayerShift(target.name);
       }
     }
 
-    // The opacity slider only works on WMS layers (an SDK feature layer has no
-    // setOpacity), so it follows the selected layer kind instead of doing nothing.
-    function syncOpacityControlToSelection() {
+    // Sync the per-layer opacity slider with whichever layer is selected in the dropdown.
+    // Supports both WMS layers (via findWmsLayersForTarget) and SDK GeoJSON feature layers
+    // (via wmeSDK.Map.getLayerOpacity / setLayerOpacity).
+    async function syncOpacityControlToSelection() {
       var target = selectedShiftTarget();
-      var isWms = !!target && target.type === 'wms';
-      opacityRange.disabled = !isWms;
-      if (!isWms) {
-        opacityLabel.textContent = 'Layer transparency (WMS layers only)';
+      if (!target) {
+        opacityRange.disabled = true;
+        opacityLabel.textContent = 'Layer transparency: —';
         return;
       }
-      var layer = W.map.getLayers().find(l => l.name === target.name) || null;
-      if (!layer) return;
-      opacityRange.value = layer.opacity * 100;
+      if (target.type === 'wms') {
+        var layers = findWmsLayersForTarget(target.name);
+        if (!layers.length) {
+          opacityRange.disabled = true;
+          opacityLabel.textContent = 'Layer transparency: —';
+          return;
+        }
+        opacityRange.disabled = false;
+        var wmsOpacity = typeof layers[0].opacity === 'number' ? layers[0].opacity : 1;
+        opacityRange.value = Math.round(wmsOpacity * 100);
       opacityLabel.textContent = 'Layer transparency: ' + opacityRange.value + ' %';
+        return;
+      }
+      if (target.type === 'geojson') {
+        try {
+          var sdkOpacity = await wmeSDK.Map.getLayerOpacity({ layerName: target.name });
+          opacityRange.disabled = false;
+          opacityRange.value = Math.round((typeof sdkOpacity === 'number' ? sdkOpacity : 1) * 100);
+          opacityLabel.textContent = 'Layer transparency: ' + opacityRange.value + ' %';
+        } catch (e) {
+          opacityRange.disabled = true;
+          opacityLabel.textContent = 'Layer transparency: —';
+        }
+        return;
+      }
+      opacityRange.disabled = true;
+      opacityLabel.textContent = 'Layer transparency: —';
     }
 
 
@@ -6316,25 +6654,21 @@ and the WME CSS-variable theming are borrowed from the Croatian WMS layers scrip
     galliPinRow.appendChild(galliPinLabel);
     galliControls.appendChild(galliPinRow);
 
-    galliPinCheckbox.addEventListener('change', function () {
+    galliPinCheckbox.addEventListener('change', async function () {
       var on = galliPinCheckbox.checked;
       npwSaveString(GALLIMAP_PIN_ENABLED_KEY, on ? 'true' : 'false');
       if (on) {
-        galliMapPinSetPosition(galliMapPinCurrent() || wmeSDK.Map.getMapCenter() || { lon: 85.324, lat: 27.717 });
-        galliStatus.textContent = 'Pin placed. Click the map to move it.';
-        galliMapToast('info', 'GalliMap pin on - click the map to move it.');
+        var pos = galliMapPinCurrent() || (await wmeSDK.Map.getMapCenter()) || { lon: 85.324, lat: 27.717 };
+        await galliMapPinSetPosition(pos);
+        galliStatus.textContent = 'Pin placed. Alt-click the map to move it.';
+        galliMapToast('info', 'GalliMap pin on - Alt-click the map to move it.');
       } else {
-        galliMapPinRemove();
+        await galliMapPinRemove();
         galliStatus.textContent = 'Pin off.';
       }
     });
 
-    // Restore the pin on load if it was left switched on AND the whole feature is enabled.
-    // When the feature is off nothing is drawn; the pin is re-placed if it is switched on again.
-    if (galliPinCheckbox.checked && galliMapEnabled()) {
-      var restoredPin = galliMapPinCurrent();
-      if (restoredPin) galliMapPinSetPosition(restoredPin);
-    }
+    // Initial pin restore is handled once by applyGalliMapEnabled(galliMapEnabled()) below.
 
     var galliTokenInput = document.createElement('input');
     galliTokenInput.type = 'password';
@@ -6359,8 +6693,8 @@ and the WME CSS-variable theming are borrowed from the Croatian WMS layers scrip
 
     var galliButtonRow = npwButtonRow(galliControls);
     npwButton(galliButtonRow, 'Show at map centre', 'Query GalliMap for the capture nearest the map centre', 'primary')
-      .addEventListener('click', function () {
-        var center = wmeSDK.Map.getMapCenter();
+      .addEventListener('click', async function () {
+        var center = await wmeSDK.Map.getMapCenter();
         if (!center) {
           galliStatus.textContent = 'Map centre not available yet.';
           galliMapToast('warning', 'Map centre not available yet - pan the map and try again.');
@@ -6386,16 +6720,17 @@ and the WME CSS-variable theming are borrowed from the Croatian WMS layers scrip
 
     // Applies the master switch: hides the controls, drops the pin and closes the viewer
     // when off; re-places the pin when on. Every lookup path also tests galliMapEnabled().
-    function applyGalliMapEnabled(enabled) {
+    async function applyGalliMapEnabled(enabled) {
       galliControls.style.display = enabled ? '' : 'none';
       if (enabled) {
         if (galliPinCheckbox.checked) {
-          galliMapPinSetPosition(galliMapPinCurrent() || wmeSDK.Map.getMapCenter() || { lon: 85.324, lat: 27.717 });
+          var pos = galliMapPinCurrent() || (await wmeSDK.Map.getMapCenter()) || { lon: 85.324, lat: 27.717 };
+          await galliMapPinSetPosition(pos);
         }
         galliStatus.textContent = '';
         return;
       }
-      galliMapPinRemove();
+      await galliMapPinRemove();
       hideGalliMap360Viewer();
       galliStatus.textContent = 'GalliMap 360 is switched off.';
     }
@@ -6476,41 +6811,45 @@ and the WME CSS-variable theming are borrowed from the Croatian WMS layers scrip
     fillWMSLayersSelectList();
     syncOpacityControlToSelection();
     refreshWmsShiftStatus();
-    opacityRange.addEventListener('input', function () {
+    opacityRange.addEventListener('input', async function () {
       var target = selectedShiftTarget();
-      if (!target || target.type !== 'wms') return;
-      var layer = W.map.getLayers().find(l => l.name === target.name) || null;
-      if (!layer) return;
-      layer.setOpacity(opacityRange.value / 100);
+      if (!target) return;
+      var value = Number(opacityRange.value) / 100;
+      if (target.type === 'wms') {
+        var layers = findWmsLayersForTarget(target.name);
+        if (!layers.length) return;
+        layers.forEach(function (layer) {
+          layer.setOpacity(value);
+        });
       opacityLabel.textContent = 'Layer transparency: ' + opacityRange.value + ' %';
+      } else if (target.type === 'geojson') {
+        try {
+          await wmeSDK.Map.setLayerOpacity({ layerName: target.name, opacity: value });
+          opacityLabel.textContent = 'Layer transparency: ' + opacityRange.value + ' %';
+        } catch (e) {
+          console.warn(scriptName + ': could not set opacity for ' + target.name, e);
+        }
+      }
     });
     WMSSelect.addEventListener('change', function () {
       syncOpacityControlToSelection();
       refreshWmsShiftStatus();
     });
-    setZOrdering(WMSLayerTogglers);
-    wmeSDK.Events.on({
-      eventName: 'wme-map-layer-added',
-      eventHandler: function () {
+    const applyZOrdering = setZOrdering(WMSLayerTogglers);
+    applyZOrdering();
+    const onMapLayerListChanged = function () {
         fillWMSLayersSelectList();
         syncOpacityControlToSelection();
         refreshWmsShiftStatus();
-      },
-    });
-    wmeSDK.Events.on({
-      eventName: 'wme-map-layer-removed',
-      eventHandler: function () {
-        fillWMSLayersSelectList();
-        syncOpacityControlToSelection();
-        refreshWmsShiftStatus();
-      },
-    });
-    wmeSDK.Events.on({ eventName: 'wme-map-layer-added', eventHandler: () => setZOrdering(WMSLayerTogglers)() });
-    wmeSDK.Events.on({ eventName: 'wme-map-layer-removed', eventHandler: () => setZOrdering(WMSLayerTogglers)() });
+      applyZOrdering();
+    };
+    wmeSDK.Events.on({ eventName: 'wme-map-layer-added', eventHandler: onMapLayerListChanged });
+    wmeSDK.Events.on({ eventName: 'wme-map-layer-removed', eventHandler: onMapLayerListChanged });
     wmeSDK.Events.on({
       eventName: 'wme-map-move-end',
       eventHandler: function () {
-        setZOrdering(WMSLayerTogglers)();
+        applyZOrdering();
+        refreshMapCenterLat();
         // Panning/zooming changes which wards are in view for the auto-loaders and which
         // features belong on the layers for the view window.
         scheduleLmcViewportUpdate();
@@ -6732,19 +7071,22 @@ and the WME CSS-variable theming are borrowed from the Croatian WMS layers scrip
   function addNewLayer(id, service, serviceLayers, zIndex = 0, opacity = 1) {
     var newLayer = {};
     newLayer.serviceType = service.type;
-    if ((service.type == 'XYZ') & (zIndex == 0)) {
+    // Some WMS call sites pass a CQL filter string in the 4th argument instead of a numeric zIndex.
+    var cqlFilter = typeof zIndex === 'string' ? zIndex : undefined;
+    var numericZIndex = typeof zIndex === 'number' ? zIndex : 0;
+    if (service.type === 'XYZ' && numericZIndex === 0) {
       newLayer.zIndex = ZIndexes.base;
     } else {
-      newLayer.zIndex = zIndex == 0 ? ZIndexes.popup : zIndex;
+      newLayer.zIndex = numericZIndex === 0 ? ZIndexes.popup : numericZIndex;
     }
     switch (service.type) {
       case 'WMS':
         // Debug log for WMS request URL and filter
-        if (typeof zIndex === 'string' && zIndex.includes("road_class='")) {
+        if (cqlFilter && cqlFilter.includes("road_class='")) {
           console.log('[WMS DEBUG] Creating WMS Layer:', id);
           console.log('[WMS DEBUG] Service URL:', service.url);
           console.log('[WMS DEBUG] Layers:', serviceLayers);
-          console.log('[WMS DEBUG] Filter:', zIndex);
+          console.log('[WMS DEBUG] Filter:', cqlFilter);
         }
         newLayer.layer = new OL.Layer.WMS(
           id,
@@ -6754,7 +7096,7 @@ and the WME CSS-variable theming are borrowed from the Croatian WMS layers scrip
             transparent: 'true',
             format: 'image/png',
             version: service.version || '1.3.0', // Use service.version if provided, else default to 1.3.0 use WMS 1.3.0 + EPSG:3857
-            CQL_FILTER: typeof zIndex === 'string' ? zIndex : undefined,
+            CQL_FILTER: cqlFilter,
           },
           {
             opacity: opacity,
@@ -6776,7 +7118,7 @@ and the WME CSS-variable theming are borrowed from the Croatian WMS layers scrip
             transparent: 'true',
             format: 'image/png',
             version: service.version || '1.1.1', //use WMS 1.1.1 + EPSG:4326
-            CQL_FILTER: typeof zIndex === 'string' ? zIndex : undefined,
+            CQL_FILTER: cqlFilter,
           },
           {
             opacity: opacity,
@@ -7213,16 +7555,16 @@ For GIS tools or legacy clients, use WMS 1.1.1 + EPSG:4326.*/
   }
 
   // Register the single master checkbox that owns every layer of the script.
-  function registerMasterLayerCheckbox() {
+  async function registerMasterLayerCheckbox() {
     if (!wmeSDK || !wmeSDK.LayerSwitcher) return;
     try {
       // Remove first so a re-init never leaves a stale checkbox behind.
-      wmeSDK.LayerSwitcher.removeLayerCheckbox({ name: scriptName });
+      await wmeSDK.LayerSwitcher.removeLayerCheckbox({ name: scriptName });
     } catch (e) {
       // Not registered yet - expected on first run.
     }
     try {
-      wmeSDK.LayerSwitcher.addLayerCheckbox({ name: scriptName, isChecked: masterLayerToggleOn });
+      await wmeSDK.LayerSwitcher.addLayerCheckbox({ name: scriptName, isChecked: masterLayerToggleOn });
     } catch (e) {
       console.error(scriptName + ': could not register the master layer checkbox', e);
     }
@@ -7487,13 +7829,13 @@ For GIS tools or legacy clients, use WMS 1.1.1 + EPSG:4326.*/
   // @returns {Function} the pass to run, taking no arguments
   function setZOrdering(layerTogglers) {
     return function () {
+      var attached = new Set(W.map.getLayers());
       for (var key in layerTogglers) {
-        for (var j = 0; j < layerTogglers[key].layerArray.length; j++) {
-          if (layerTogglers[key].layerArray[j].zIndex > 0) {
-            var l = W.map.getLayers().find(layer => layer.name === layerTogglers[key].layerName);
-            if (l !== undefined) {
-              l.setZIndex(layerTogglers[key].layerArray[j].zIndex);
-            }
+        var entries = layerTogglers[key].layerArray;
+        for (var j = 0; j < entries.length; j++) {
+          var item = entries[j];
+          if (typeof item.zIndex === 'number' && item.zIndex > 0 && item.layer && attached.has(item.layer)) {
+            item.layer.setZIndex(item.zIndex);
           }
         }
       }
@@ -8422,13 +8764,23 @@ For GIS tools or legacy clients, use WMS 1.1.1 + EPSG:4326.*/
     return inside;
   }
 
+  /** Point-in-polygon with hole support: inside exterior ring [0] and outside all hole rings [1..]. */
+  function postalPointInPolygonRings(point, rings) {
+    if (!Array.isArray(rings) || !rings.length) return false;
+    if (!postalPointInRing(point, rings[0])) return false;
+    for (var h = 1; h < rings.length; h++) {
+      if (postalPointInRing(point, rings[h])) return false;
+    }
+    return true;
+  }
+
   function postalPointInFeature(point, feature) {
     var geometry = feature && feature.geometry;
     if (!geometry || !geometry.coordinates) return false;
-    if (geometry.type === 'Polygon') return postalPointInRing(point, geometry.coordinates[0]);
+    if (geometry.type === 'Polygon') return postalPointInPolygonRings(point, geometry.coordinates);
     if (geometry.type === 'MultiPolygon') {
       for (var i = 0; i < geometry.coordinates.length; i++) {
-        if (postalPointInRing(point, geometry.coordinates[i][0])) return true;
+        if (postalPointInPolygonRings(point, geometry.coordinates[i])) return true;
       }
     }
     return false;
@@ -8577,11 +8929,11 @@ For GIS tools or legacy clients, use WMS 1.1.1 + EPSG:4326.*/
   // carries primaryStreetId but NO city id of its own.
   // The city is used for CHECKING only - the match is driven by the ward polygon - so a
   // missing or renamed city can only ever be reported, never allowed to change the code.
-  function postalSegmentAddress(segment) {
+  async function postalSegmentAddress(segment) {
     var names = { street: '', city: '' };
     try {
       if (!segment) return names;
-      var address = wmeSDK.DataModel.Segments.getAddress({ segmentId: segment.id });
+      var address = await wmeSDK.DataModel.Segments.getAddress({ segmentId: segment.id });
       if (!address) return names;
       names.street = postalRealName(address.street && address.street.name);
       names.city = postalRealName(address.city && address.city.name);
@@ -8597,11 +8949,11 @@ For GIS tools or legacy clients, use WMS 1.1.1 + EPSG:4326.*/
   // scraped from the panel, which would break on a WME rename.
   // A venue whose address was never filled in comes back with WME's "None" placeholder,
   // which is filtered here exactly as it is for a street name.
-  function postalVenueAddress(venue) {
+  async function postalVenueAddress(venue) {
     var names = { street: '', city: '', houseNumber: '' };
     try {
       if (!venue) return names;
-      var address = wmeSDK.DataModel.Venues.getAddress({ venueId: venue.id });
+      var address = await wmeSDK.DataModel.Venues.getAddress({ venueId: venue.id });
       if (!address) return names;
       names.street = postalRealName(address.street && address.street.name);
       names.city = postalRealName(address.city && address.city.name);
@@ -8659,10 +9011,10 @@ For GIS tools or legacy clients, use WMS 1.1.1 + EPSG:4326.*/
   // address in front of a user who copies it straight into WME.
   // @returns {{kind: string, segment: Object|null, venue: Object|null}|null} null when the
   //   selection is not something with an address
-  function postalResolveTarget() {
+  async function postalResolveTarget() {
     var selection = null;
     try {
-      selection = wmeSDK.Editing.getSelection();
+      selection = await wmeSDK.Editing.getSelection();
     } catch (e) {
       return null;
     }
@@ -8671,7 +9023,7 @@ For GIS tools or legacy clients, use WMS 1.1.1 + EPSG:4326.*/
     if (selection.objectType === 'segment') {
       var segment = null;
       try {
-        segment = wmeSDK.DataModel.Segments.getById({ segmentId: selection.ids[0] });
+        segment = await wmeSDK.DataModel.Segments.getById({ segmentId: selection.ids[0] });
       } catch (e) {
         return null;
       }
@@ -8684,7 +9036,7 @@ For GIS tools or legacy clients, use WMS 1.1.1 + EPSG:4326.*/
       try {
         // Venues are fetched by id, so the call is wrapped: an id the SDK cannot resolve
         // simply means no card rather than a broken render.
-        venue = wmeSDK.DataModel.Venues.getById({ venueId: selection.ids[0] });
+        venue = await wmeSDK.DataModel.Venues.getById({ venueId: selection.ids[0] });
       } catch (e) {
         venue = null;
       }
@@ -8726,10 +9078,22 @@ For GIS tools or legacy clients, use WMS 1.1.1 + EPSG:4326.*/
     // any shape an editor could draw, and it is a single pass with no allocation.
     var ring = coordinates[0];
     if (!ring || !ring.length) return null;
+    // Closed GeoJSON rings repeat the first vertex at the end; skip the closing duplicate
+    // so vertex 0 is not double-weighted in the average.
+    var end = ring.length;
+    if (
+      end > 1 &&
+      ring[0] &&
+      ring[end - 1] &&
+      Number(ring[0][0]) === Number(ring[end - 1][0]) &&
+      Number(ring[0][1]) === Number(ring[end - 1][1])
+    ) {
+      end--;
+    }
     var sumX = 0;
     var sumY = 0;
     var count = 0;
-    for (var i = 0; i < ring.length; i++) {
+    for (var i = 0; i < end; i++) {
       var pair = ring[i];
       if (!pair || pair.length < 2) continue;
       var lon = Number(pair[0]);
@@ -8752,26 +9116,29 @@ For GIS tools or legacy clients, use WMS 1.1.1 + EPSG:4326.*/
   // omits the absent part, exactly as it already does for a nameless street.
   // The venue's own NAME is read as well: it is what a place is, and a venue with no street
   // filled in would otherwise lead the address with nothing.
-  function postalAddressNames(target) {
+  async function postalAddressNames(target) {
     var names = { street: '', houseNumber: '', city: '', name: '' };
 
     if (target.kind === 'segment') {
-      var segmentNames = postalSegmentAddress(target.segment);
+      var segmentNames = await postalSegmentAddress(target.segment);
       names.street = segmentNames.street;
       names.city = segmentNames.city;
       return names;
     }
 
     names.name = postalRealName(target.venue.name);
-    var venueAddress = postalVenueAddress(target.venue);
+    var venueAddress = await postalVenueAddress(target.venue);
     names.street = venueAddress.street;
     names.houseNumber = venueAddress.houseNumber;
     names.city = venueAddress.city;
     return names;
   }
 
+  var postalUpdateSeq = 0;
+
   /** Builds and places the card for the current selection (or removes it). */
-  function postalUpdateAddressCard() {
+  async function postalUpdateAddressCard() {
+    var seq = ++postalUpdateSeq;
     // Two conditions, ANDed - both must hold or there is no card:
     //   1. the "Show postal card address" switch is on, and
     //   2. a Nepal GIS ward (NP_W_*) KML layer is loaded, which is the only layer the
@@ -8786,7 +9153,8 @@ For GIS tools or legacy clients, use WMS 1.1.1 + EPSG:4326.*/
     }
 
     // Segment or place - both have a Waze address, so both get a card when they resolve.
-    var target = postalResolveTarget();
+    var target = await postalResolveTarget();
+    if (seq !== postalUpdateSeq) return;
     if (!target) {
       postalRemoveAddressCard();
       return;
@@ -8822,7 +9190,8 @@ For GIS tools or legacy clients, use WMS 1.1.1 + EPSG:4326.*/
     var ward = point ? postalWardAtPoint(point) : null;
     var properties = (ward && ward.properties) || null;
 
-    var names = postalAddressNames(target);
+    var names = await postalAddressNames(target);
+    if (seq !== postalUpdateSeq) return;
     // The Waze city is read here rather than further down because the address needs it
     // too: the sheet's Waze City Name is the sub-city of the ward, so it is inserted in
     // front of the ward part (see postalSubCityName) when the "Combine the sub-city in
@@ -8951,26 +9320,43 @@ For GIS tools or legacy clients, use WMS 1.1.1 + EPSG:4326.*/
         });
       });
 
-      descBtn.addEventListener('click', function () {
+      descBtn.addEventListener('click', async function () {
         var value = card.querySelector('.npw-address-value');
         value = value ? value.textContent : '';
         if (!value) return;
-        var target = postalResolveTarget();
+        var target = await postalResolveTarget();
         // The button only exists next to a place's address editor; a segment has no place
         // description, so a segment selection simply does nothing here.
         if (!target || target.kind !== 'venue') return;
         var venueId = target.venue.id;
+        try {
+          if (!(await wmeSDK.Editing.isEditingAllowed())) {
+            WazeToastr.Alerts.warning(scriptName, 'Editing is currently disallowed in WME.', false, false, 4000);
+            return;
+          }
+          if (!(await wmeSDK.DataModel.Venues.hasPermissions({ venueId: venueId, permission: 'EDIT_PROPERTIES' }))) {
+            WazeToastr.Alerts.warning(scriptName, 'You do not have permission to edit this place.', false, false, 4000);
+            return;
+          }
+        } catch (e) {
+          console.warn(scriptName + ': could not verify venue edit permissions', e);
+        }
         var current = target.venue.description ? String(target.venue.description).trim() : '';
-        var writeDescription = function () {
+        var writeDescription = async function () {
           try {
-            wmeSDK.DataModel.Venues.updateVenue({ venueId: venueId, description: value });
+            await wmeSDK.DataModel.Venues.updateVenue({ venueId: venueId, description: value });
             flashIcon(descBtn, DESC_ICON);
           } catch (e) {
             console.warn(scriptName + ': could not write the place description', e);
+            try {
+              WazeToastr.Alerts.warning(scriptName, 'Could not write the place description: ' + (e.message || e), false, false, 5000);
+            } catch (toastErr) {
+              // ignore
+            }
           }
         };
         if (!current) {
-          writeDescription();
+          await writeDescription();
           return;
         }
         // Never overwrite text that is already there without asking - the description is
@@ -8979,7 +9365,7 @@ For GIS tools or legacy clients, use WMS 1.1.1 + EPSG:4326.*/
           WazeToastr.Alerts.confirm(
             scriptName,
             'This place already has a description. Replace it with the postal address?',
-            writeDescription,
+            function () { writeDescription(); },
             function () {},
             'Replace',
             'Keep'
@@ -9059,11 +9445,9 @@ For GIS tools or legacy clients, use WMS 1.1.1 + EPSG:4326.*/
     clearTimeout(postalAddressTimer);
     postalAddressTimer = setTimeout(function () {
       postalAddressTimer = null;
-      try {
-        postalUpdateAddressCard();
-      } catch (e) {
+      Promise.resolve(postalUpdateAddressCard()).catch(function (e) {
         console.warn(scriptName + ': could not build the postal address card', e);
-      }
+      });
     }, delayMs === undefined ? 150 : delayMs);
   }
 
@@ -9078,10 +9462,18 @@ For GIS tools or legacy clients, use WMS 1.1.1 + EPSG:4326.*/
   // The callback does no DOM work of its own - it debounces into postalScheduleAddressCard -
   // so the observer can never feed itself into a loop, and the node count is never read.
   var postalAddressObserver = null;
+  var postalObservedPanel = null;
   function postalEnsureAddressObserver() {
-    if (postalAddressObserver || typeof MutationObserver !== 'function') return;
+    if (typeof MutationObserver !== 'function') return;
+    if (postalAddressObserver && postalObservedPanel && document.contains(postalObservedPanel)) return;
+    if (postalAddressObserver) {
+      postalAddressObserver.disconnect();
+      postalAddressObserver = null;
+      postalObservedPanel = null;
+    }
     var target = postalEditPanel();
     if (!target) return;
+    postalObservedPanel = target;
     postalAddressObserver = new MutationObserver(function () {
       postalScheduleAddressCard(60);
     });
@@ -9091,7 +9483,7 @@ For GIS tools or legacy clients, use WMS 1.1.1 + EPSG:4326.*/
   // Function to create a feature-layer SDK layer. Today this is the LMC ward address
   // points and boundary; any future importer (KML, GPX, ...) that produces GeoJSON
   // features can call it with its own layer name and type.
-  function createGeoJSONLayer(geojsonData, layerName, wardNo, layerType) {
+  async function createGeoJSONLayer(geojsonData, layerName, wardNo, layerType) {
     try {
       layerType = layerType || 'buildings';
 
@@ -9101,8 +9493,7 @@ For GIS tools or legacy clients, use WMS 1.1.1 + EPSG:4326.*/
       writeLayerStyleState(layerName, resolveStyleValues(rawStyleValues(layerName)));
       applyLayerStyleAugment(layerName);
 
-      console.log(`${scriptName}: Creating ${layerType} SDK layer for Ward ${wardNo}`);
-      console.log(`${scriptName}: GeoJSON data:`, geojsonData);
+      console.log(`${scriptName}: Creating ${layerType} SDK layer for Ward ${wardNo} (${geojsonData?.features?.length || 0} feature(s))`);
 
       // Ensure we have valid GeoJSON
       if (!geojsonData || !geojsonData.features || geojsonData.features.length === 0) {
@@ -9112,21 +9503,18 @@ For GIS tools or legacy clients, use WMS 1.1.1 + EPSG:4326.*/
       // Parse GeoJSON - convert string to object if needed
       const geojson = typeof geojsonData === 'string' ? JSON.parse(geojsonData) : geojsonData;
       
-      // Remove Z coordinates (elevation) from all features as OpenLayers 2 doesn't handle 3D coordinates well
-      geojson.features.forEach(feature => {
-        if (feature.geometry && feature.geometry.coordinates) {
-          feature.geometry.coordinates = removeZCoordinates(feature.geometry.coordinates);
-        }
-      });
+      console.log(`${scriptName}: Processing ${geojson.features.length} features from GeoJSON (Z-coordinates stripped & cloned)`);
       
-      console.log(`${scriptName}: Processing ${geojson.features.length} features from GeoJSON (Z-coordinates removed)`);
-      
-      // Build SDK features. A SdkFeature id is required, and the GeoJSON properties
-      // are kept as they are - they carry the fields the label is built from.
+      // Build SDK features with freshly cloned coordinates (2D) and properties so in-place
+      // shifting or label annotation never mutates any caller-owned or cached source objects.
       const sdkFeatures = [];
       geojson.features.forEach((feature, index) => {
-        if (!feature || !feature.geometry) return;
-        const properties = feature.properties || {};
+        if (!feature || !feature.geometry || !feature.geometry.coordinates) return;
+        const geometry = {
+          type: feature.geometry.type,
+          coordinates: removeZCoordinates(feature.geometry.coordinates),
+        };
+        const properties = Object.assign({}, feature.properties || {});
         if (layerType === 'buildings') {
           // Create a custom label by filtering out null/undefined values
           const labelParts = [];
@@ -9157,17 +9545,18 @@ For GIS tools or legacy clients, use WMS 1.1.1 + EPSG:4326.*/
           const wardTitle = properties[NP_GIS_LABEL_FIELD];
           properties.custom_label =
             wardTitle === null || wardTitle === undefined ? '' : String(wardTitle);
-          // Postal codes for this ward when the sheet is already in memory. If it is
-          // not, postalApplyToLoadedLayers() annotates this layer the moment it arrives.
-          postalAnnotateFeature(properties);
         }
+        // Annotate postal codes for any joinable local-unit feature (both wards and
+        // municipalities) when the sheet is already in memory; postalApplyToLoadedLayers()
+        // backfills if the sheet arrives later.
+          postalAnnotateFeature(properties);
         // Precompute the bbox the view windowing compares against (see windowLayerFeatures)
-        const featureBboxBox = lmcBboxOfCoordinates(feature.geometry.coordinates);
+        const featureBboxBox = lmcBboxOfCoordinates(geometry.coordinates);
         if (featureBboxBox) properties.__bbox = featureBboxBox;
         sdkFeatures.push({
           id: layerName + '_' + index,
           type: 'Feature',
-          geometry: feature.geometry,
+          geometry: geometry,
           properties: properties,
         });
       });
@@ -9188,12 +9577,12 @@ For GIS tools or legacy clients, use WMS 1.1.1 + EPSG:4326.*/
         styleContext: buildLayerStyleContext(layerName, layerType),
       };
 
-      wmeSDK.Map.addLayer(layerConfig);
+      await wmeSDK.Map.addLayer(layerConfig);
 
       // Bulk load - the GeoJSON was already parsed, so validation is skipped on purpose.
       // With the view filter on, only the features inside the padded view go on the layer
       // now; windowLayerFeatures() then tops the layer up as the map is panned.
-      const initialViewBox = lmcViewFilterEnabled ? paddedViewBox() : null;
+      const initialViewBox = lmcViewFilterEnabled ? await paddedViewBox() : null;
       const featuresOnLayer = initialViewBox
         ? sdkFeatures.filter(function (feature) {
             const box = featureBbox(feature);
@@ -9210,13 +9599,13 @@ For GIS tools or legacy clients, use WMS 1.1.1 + EPSG:4326.*/
         delete lmcLayerWindows[layerName];
       }
       if (featuresOnLayer.length > 0) {
-        wmeSDK.Map.dangerouslyAddFeaturesToLayerWithoutValidation({ features: featuresOnLayer, layerName: layerName });
+        await wmeSDK.Map.dangerouslyAddFeaturesToLayerWithoutValidation({ features: featuresOnLayer, layerName: layerName });
       }
-      wmeSDK.Map.setLayerVisibility({ layerName: layerName, visibility: true });
+      await wmeSDK.Map.setLayerVisibility({ layerName: layerName, visibility: true });
       console.log(`${scriptName}: Added ${featuresOnLayer.length} of ${sdkFeatures.length} features to SDK layer ${layerName}`);
 
       // z-index based on layer type - boundaries below buildings
-      wmeSDK.Map.setLayerZIndex({
+      await wmeSDK.Map.setLayerZIndex({
         layerName: layerName,
         zIndex: layerType === 'boundary' ? ZIndexes.popup + 5 : ZIndexes.popup + 10,
       });
@@ -9266,16 +9655,33 @@ function scriptupdatemonitor() {
     setTimeout(scriptupdatemonitor, 250);
   }
 }
-  function bootstrap() {
-    wmeSDK = unsafeWindow.getWmeSdk({ scriptId: 'nepali-gis-layers', scriptName });
-    console.log(`${scriptName} initialized.`);
+  async function bootstrap() {
+    try {
+      wmeSDK = unsafeWindow.getWmeSdk({
+        scriptId: 'nepali-gis-layers',
+        scriptName,
+        mode: 'async',
+      });
+      console.log(`${scriptName} initialized (async SDK mode).`);
 scriptupdatemonitor();
-    // SDK event bus (replaces document.addEventListener('wme-map-data-loaded', ...)).
-    // Resolves once map data has been fetched; runs init exactly once.
-    wmeSDK.Events.once({ eventName: 'wme-map-data-loaded' }).then(init);
+      if (await wmeSDK.State.isReady()) {
+        await init();
+      } else {
+        await wmeSDK.Events.once({ eventName: 'wme-ready' });
+        await init();
+      }
+    } catch (error) {
+      console.error(`${scriptName}: Failed during bootstrap`, error);
+    }
   }
 
-  unsafeWindow.SDK_INITIALIZED.then(bootstrap);
+  if (typeof unsafeWindow !== 'undefined' && unsafeWindow.SDK_INITIALIZED) {
+    unsafeWindow.SDK_INITIALIZED.then(bootstrap).catch(function (err) {
+      console.error(`${scriptName}: SDK_INITIALIZED rejected`, err);
+    });
+  } else {
+    console.warn(`${scriptName}: unsafeWindow.SDK_INITIALIZED is undefined`);
+  }
   /*
    * The version history used to live here as a ~350-line comment block. It now lives in
    * CHANGELOG.md next to this script - nothing read it at runtime, and the update dialog
