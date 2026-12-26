@@ -1,6 +1,6 @@
 // ==UserScript==
 // @name          Nepali GIS layers
-// @version       2026.12.23.001
+// @version       2026.12.26.001
 // @author        kid4rm90s
 // @description   Displays layers from Nepali GIS services in WME
 // @include      /^https:\/\/(www|beta)\.waze\.com\/(?!user\/)(.{2,6}\/)?editor.*$/
@@ -3699,12 +3699,12 @@ and the WME CSS-variable theming are borrowed from the Croatian WMS layers scrip
     };
 
     // adresy WMS služeb * WMS service addresses
-    var service_wms_PL2023 = {
-      type: 'WMS',
-      url: 'https://geoserver.softwel.com.np/geoserver/ows/wms?CQL_FILTER=dyear%3D%272023%27',
-      attribution: '© DoR / Softwel.com.np',
-      comment: 'ssrn_PavementLayer2023',
-    };
+    // var service_wms_PL2023 = {
+    //   type: 'WMS',
+    //   url: 'https://geoserver.softwel.com.np/geoserver/ows/wms?CQL_FILTER=dyear%3D%272023%27',
+    //   attribution: '© DoR / Softwel.com.np',
+    //   comment: 'ssrn_PavementLayer2023',
+    // };
 
     var service_wms_softwel = {
       type: 'WMS',
@@ -3839,7 +3839,9 @@ and the WME CSS-variable theming are borrowed from the Croatian WMS layers scrip
     WMSLayerTogglers.wms_prtmp_customs = addLayerToggler(groupTogglerPlaces, 'Customs Office', false, [addNewLayer('wms_prtmp_customs', service_wms_softwel, 'prtmp_01:trade_transit', ZIndexes.popup)]);
 
     //SILNICE * ROAD
-    WMSLayerTogglers.wms_PL2023 = addLayerToggler(groupTogglerRoad, 'SSRN Highway 2023', false, [addNewLayer('wms_PL2023', service_wms_PL2023, 'ssrn:ssrn_pavementstatus')]);
+    WMSLayerTogglers.wms_PL2023 = addLayerToggler(groupTogglerRoad, 'SSRN Highway 2023', false, [addNewLayer('wms_PL2023', service_wms_softwel, 'ssrn:ssrn_pavementstatus', "dyear='2023'")]);
+    WMSLayerTogglers.wms_PL2026 = addLayerToggler(groupTogglerRoad, 'SSRN Highway 2026', false, [addNewLayer('wms_PL2026', service_wms_softwel, 'ssrn:ssrn_pavementstatus', "dyear='2026'")]);
+    WMSLayerTogglers.wms_ROW2025 = addLayerToggler(groupTogglerRoad, 'SSRN ROW NH Links 25', false, [addNewLayer('wms_ROW2025', service_wms_softwel, 'row:row_nh_links', "dyear='2025'")]);
     WMSLayerTogglers.wms_PRTMP_NH = addLayerToggler(groupTogglerRoad, 'NH 2023 (BSM/PRTMP)', false, [addNewLayer('wms_PRTMP_NH', service_wms_softwel, 'prtmp_01:road_network,prtmp_01:road_network_name', "road_class='NH';road_class='NH'")]);
     WMSLayerTogglers.wms_PRTMP_PH = addLayerToggler(groupTogglerRoad, 'PH 2023 (BSM/PRTMP)', false, [addNewLayer('wms_PRTMP_PH', service_wms_softwel, 'prtmp_01:road_network,prtmp_01:road_network_name', "road_class='PH';road_class='PH'")]);
     WMSLayerTogglers.wms_PRTMP_PR = addLayerToggler(groupTogglerRoad, 'PR 2023 (BSM/PRTMP)', false, [addNewLayer('wms_PRTMP_PR', service_wms_softwel, 'prtmp_01:road_network,prtmp_01:road_network_name', "road_class='PR';road_class='PR'")]);
@@ -3934,7 +3936,9 @@ and the WME CSS-variable theming are borrowed from the Croatian WMS layers scrip
         { key: 'wms_prtmp_ward', service: service_wms_softwel, queryLayer: 'prtmp_01:prtmp_ward_center', displayName: 'Ward Centre (PRTMP)', formatFn: (feature) => formatFeatureInfo('WARD', feature) },
         { key: 'wms_prtmp_tourist', service: service_wms_softwel, queryLayer: 'prtmp_01:tourist_attraction', displayName: 'Tourist Attraction', formatFn: (feature) => formatFeatureInfo('TOURIST', feature) },
         { key: 'wms_prtmp_customs', service: service_wms_softwel, queryLayer: 'prtmp_01:trade_transit', displayName: 'Customs Office', formatFn: (feature) => formatFeatureInfo('CUSTOMS', feature) },
-        { key: 'wms_PL2023', service: service_wms_PL2023, queryLayer: 'ssrn:ssrn_pavementstatus', displayName: 'SSRN Highway 2023', formatFn: (feature) => formatFeatureInfo('SSRN', feature) },
+        { key: 'wms_PL2023', service: service_wms_softwel, queryLayer: 'ssrn:ssrn_pavementstatus', displayName: 'SSRN Highway 2023', formatFn: (feature) => formatFeatureInfo('SSRN', feature), cqlFilter: "dyear='2023'" },
+        { key: 'wms_PL2026', service: service_wms_softwel, queryLayer: 'ssrn:ssrn_pavementstatus', displayName: 'SSRN Highway 2026', formatFn: (feature) => formatFeatureInfo('SSRN', feature), cqlFilter: "dyear='2026'" },
+        { key: 'wms_ROW2025', service: service_wms_softwel, queryLayer: 'row:row_nh_links', displayName: 'SSRN ROW NH Links 25', formatFn: (feature) => formatFeatureInfo('ROW', feature), cqlFilter: "dyear='2025'" },
         { key: 'wms_PRTMP_NH', service: service_wms_softwel, queryLayer: 'prtmp_01:road_network', displayName: 'NH 2023 (BSM/PRTMP)', formatFn: (feature) => formatFeatureInfo('BSM', feature), cqlFilter: "road_class='NH'" },
         { key: 'wms_PRTMP_PH', service: service_wms_softwel, queryLayer: 'prtmp_01:road_network', displayName: 'PH 2023 (BSM/PRTMP)', formatFn: (feature) => formatFeatureInfo('BSM', feature), cqlFilter: "road_class='PH'" },
         { key: 'wms_PRTMP_PR', service: service_wms_softwel, queryLayer: 'prtmp_01:road_network', displayName: 'PR 2023 (BSM/PRTMP)', formatFn: (feature) => formatFeatureInfo('BSM', feature), cqlFilter: "road_class='PR'" },
@@ -4905,6 +4909,18 @@ and the WME CSS-variable theming are borrowed from the Croatian WMS layers scrip
             ['pave_type', 'Pavement type'],
             ['last_resurface', 'Last Resurface Year'],
             ['pave_width', 'Pave Width'],
+            ['dyear', 'Year'],
+            ['add_date', 'Added'],
+          ],
+        },
+        ROW: {
+          title: (feature) => feature.layerName || 'ROW NH Links',
+          fields: [
+            ['road_refno', 'Road Code'],
+            ['link_name', 'Link Name'],
+            ['road_name', 'Road Name'],
+            ['link_from', 'From chainage'],
+            ['link_to', 'To chainage'],
             ['dyear', 'Year'],
             ['add_date', 'Added'],
           ],
