@@ -1,6 +1,6 @@
 // ==UserScript==
 // @name          Nepali GIS layers Beta
-// @version       2026.12.28.008
+// @version       2026.12.29.004
 // @author        kid4rm90s
 // @description   Displays layers from Nepali GIS services in WME
 // @include      /^https:\/\/(www|beta)\.waze\.com\/(?!user\/)(.{2,6}\/)?editor.*$/
@@ -67,6 +67,7 @@ and the WME CSS-variable theming are borrowed from the Croatian WMS layers scrip
   var WMSLayerTogglers = {};
   var loadedGeoJSONLayers = [];
   var geoJsonLayerOffsets = {};
+  var refreshShiftedLayersListHook = null;
   // Refresh callbacks of the collapsible group cards' "on/total" badges. They are
   // rebuilt with the panel and re-run whenever a layer's checkbox state changes.
   var categoryCountRefreshers = [];
@@ -93,6 +94,7 @@ and the WME CSS-variable theming are borrowed from the Croatian WMS layers scrip
     collapsed: '_wme_nepali_wms_collapsed',      // { cardStorageKey: boolean }
     subTab: '_wme_nepali_wms_subtab',            // bare tab id (string)
     layerOffsets: '_wme_nepali_wms_layer_offsets', // { layerName: { east, north } } in metres
+    geoJsonOffsets: '_wme_nepali_geojson_offsets', // { layerName: { x, y } } in WGS84 degrees
     postal: '_wme_nepali_wms_postal',            // { wardCodes, autoLoad, subCity, provinceSuffix }
     closures: '_wme_nepali_wms_closures',        // { enabled: boolean }
     gallimapToken: '_wme_nepali_wms_gallimap_token',   // bare GalliMap access token (string)
@@ -785,6 +787,7 @@ and the WME CSS-variable theming are borrowed from the Croatian WMS layers scrip
   function updateGeoJsonLayerSelector() {
     fillWMSLayersSelectList();
     fillStyleScopeSelect();
+    if (refreshShiftedLayersListHook) refreshShiftedLayersListHook();
   }
 
   // The shared shift dropdown carries the layer KIND in its value, so one pad can
@@ -813,7 +816,7 @@ and the WME CSS-variable theming are borrowed from the Croatian WMS layers scrip
     var list = [];
     for (var key in WMSLayerTogglers) {
       var toggler = WMSLayerTogglers[key];
-      if (!toggler || toggler.serviceType !== 'WMS') continue;
+      if (!toggler || (toggler.serviceType !== 'WMS' && toggler.serviceType !== 'XYZ')) continue;
       var isOnMap = toggler.layerArray.some(function (item) {
         return !!item.layer && attached.indexOf(item.layer) !== -1;
       });
@@ -1630,13 +1633,15 @@ and the WME CSS-variable theming are borrowed from the Croatian WMS layers scrip
     globalOption.value = 'global';
     globalOption.textContent = 'All layers (global)';
     select.appendChild(globalOption);
+    var matched = false;
     loadedGeoJSONLayers.forEach(function (info) {
       var option = document.createElement('option');
       option.value = STYLE_LAYER_KEY_PREFIX + info.name;
       option.textContent = info.name;
+      if (option.value === previous) matched = true;
       select.appendChild(option);
     });
-    if (select.querySelector('option[value="' + previous + '"]')) {
+    if (matched) {
       select.value = previous;
     }
     // Let the panel repopulate the controls for the scope that is now selected.
@@ -2007,7 +2012,6 @@ and the WME CSS-variable theming are borrowed from the Croatian WMS layers scrip
     delete layerStyleStates[layerName];
     delete layerStyleAugments[layerName];
     delete lmcLayerWindows[layerName];
-    delete geoJsonLayerOffsets[layerName];
     updateGeoJsonLayerSelector();
     // Shared teardown for both loaders, so it is also the one place a Nepal GIS ward layer
     // can leave the map. If that was the last one, the address card has no ward polygon to
@@ -2884,6 +2888,64 @@ and the WME CSS-variable theming are borrowed from the Croatian WMS layers scrip
     await kmcUpdateIdleStatus();
   }
 
+  async function kmcReplaceLayerFeaturesInPlace(layerInfo, rawFeatures) {
+    var layerName = layerInfo.name;
+    var sdkFeatures = [];
+    rawFeatures.forEach(function (feature, index) {
+      if (!feature || !feature.geometry || !feature.geometry.coordinates) return;
+      var geometry = {
+        type: feature.geometry.type,
+        coordinates: removeZCoordinates(feature.geometry.coordinates),
+      };
+      var properties = Object.assign({}, feature.properties || {});
+      postalAnnotateFeature(properties);
+      var featureBboxBox = lmcBboxOfCoordinates(geometry.coordinates);
+      if (featureBboxBox) properties.__bbox = featureBboxBox;
+      sdkFeatures.push({
+        id: layerName + '_' + index,
+        type: 'Feature',
+        geometry: geometry,
+        properties: properties,
+      });
+    });
+
+    var existingOffset = geoJsonLayerOffsets[layerName];
+    if (existingOffset && (existingOffset.x || existingOffset.y)) {
+      translateGeoJsonFeatures(sdkFeatures, existingOffset.x, existingOffset.y);
+    }
+
+    try {
+      await wmeSDK.Map.removeAllFeaturesFromLayer({ layerName: layerName });
+    } catch (e) {
+      // Ignore if already empty.
+    }
+
+    var viewBox = lmcViewFilterEnabled ? await paddedViewBox() : null;
+    var featuresOnLayer = viewBox
+      ? sdkFeatures.filter(function (feature) {
+          var box = featureBbox(feature);
+          return !box || lmcBboxesIntersect(viewBox, box);
+        })
+      : sdkFeatures;
+    if (viewBox) {
+      var layerIds = {};
+      featuresOnLayer.forEach(function (feature) {
+        layerIds[feature.id] = true;
+      });
+      lmcLayerWindows[layerName] = { box: viewBox.slice(), ids: layerIds };
+    } else {
+      delete lmcLayerWindows[layerName];
+    }
+
+    layerInfo.sdkFeatures = sdkFeatures;
+    if (featuresOnLayer.length > 0) {
+      await wmeSDK.Map.dangerouslyAddFeaturesToLayerWithoutValidation({
+        features: featuresOnLayer,
+        layerName: layerName,
+      });
+    }
+  }
+
   async function kmcUpdateMvtLayer(def, extent, zoom) {
     if (!kmcEnabledLayers[def.key]) {
       if (findGeoJsonLayer(def.layerName)) await removeLmcLayer(def.layerName);
@@ -2922,23 +2984,27 @@ and the WME CSS-variable theming are borrowed from the Croatian WMS layers scrip
       }
     }
 
-    if (findGeoJsonLayer(def.layerName)) {
-      await removeLmcLayer(def.layerName);
-    }
-    if (allFeatures.length > 0 && kmcEnabledLayers[def.key]) {
-      layerStyleAugments[def.layerName] = kmcStyleAugment(def);
-      try {
-        await createGeoJSONLayer(
-          { type: 'FeatureCollection', features: allFeatures },
-          def.layerName,
-          def.label,
-          def.layerType
-        );
-        await wmeSDK.Map.setLayerOpacity({ layerName: def.layerName, opacity: kmcGroupOpacity });
-      } catch (e) {
-        delete layerStyleAugments[def.layerName];
-        throw e;
+    var existingLayer = findGeoJsonLayer(def.layerName);
+    if (kmcEnabledLayers[def.key]) {
+      if (existingLayer) {
+        await kmcReplaceLayerFeaturesInPlace(existingLayer, allFeatures);
+      } else if (allFeatures.length > 0) {
+        layerStyleAugments[def.layerName] = kmcStyleAugment(def);
+        try {
+          await createGeoJSONLayer(
+            { type: 'FeatureCollection', features: allFeatures },
+            def.layerName,
+            def.label,
+            def.layerType
+          );
+          await wmeSDK.Map.setLayerOpacity({ layerName: def.layerName, opacity: kmcGroupOpacity });
+        } catch (e) {
+          delete layerStyleAugments[def.layerName];
+          throw e;
+        }
       }
+    } else if (existingLayer) {
+      await removeLmcLayer(def.layerName);
     }
     return { tiles: tiles.length, features: allFeatures.length, zoomBlocked: false };
   }
@@ -3260,10 +3326,13 @@ and the WME CSS-variable theming are borrowed from the Croatian WMS layers scrip
     var lat = Number(rec.lat_field);
     var lon = Number(rec.long_field);
     if (isNaN(lat) || isNaN(lon)) return;
+    var bldgOffset = geoJsonLayerOffsets['KMC_Buildings'];
+    var dispLon = lon + (bldgOffset ? bldgOffset.x || 0 : 0);
+    var dispLat = lat + (bldgOffset ? bldgOffset.y || 0 : 0);
 
     if (panTo && wmeSDK && wmeSDK.Map) {
       try {
-        await wmeSDK.Map.setMapCenter({ lonLat: { lon: lon, lat: lat } });
+        await wmeSDK.Map.setMapCenter({ lonLat: { lon: dispLon, lat: dispLat } });
         var curZoom = await wmeSDK.Map.getZoomLevel();
         if (curZoom < 19) {
           await wmeSDK.Map.setZoomLevel({ zoomLevel: 19 });
@@ -3294,7 +3363,7 @@ and the WME CSS-variable theming are borrowed from the Croatian WMS layers scrip
     var roadPart = (rec.road && rec.road.road_name_en) || rec.metric_address || '';
     features.push({
       type: 'Feature',
-      geometry: { type: 'Point', coordinates: [lon, lat] },
+      geometry: { type: 'Point', coordinates: [dispLon, dispLat] },
       properties: {
         custom_label: (rec.house_no || '') + (roadPart ? '\n' + roadPart : ''),
       },
@@ -3320,7 +3389,7 @@ and the WME CSS-variable theming are borrowed from the Croatian WMS layers scrip
       delete layerStyleAugments[KMC_HIGHLIGHT_LAYER_NAME];
       console.warn(scriptName + ': highlight layer error', e);
     }
-    showWMSPopupAtPixel({ lon: lon, lat: lat }, kmcBuildingPopupHtml(rec));
+    showWMSPopupAtPixel({ lon: dispLon, lat: dispLat }, kmcBuildingPopupHtml(rec));
   }
 
   /** Renders all house numbers from a Plus Code cell onto KMC_House_Numbers. */
@@ -3393,8 +3462,11 @@ and the WME CSS-variable theming are borrowed from the Croatian WMS layers scrip
     if (!feat || !feat.geometry || !feat.geometry.coordinates) return;
     var box = lmcBboxOfCoordinates(feat.geometry.coordinates);
     if (!box) return;
-    var lon = (box[0] + box[2]) / 2;
-    var lat = (box[1] + box[3]) / 2;
+    var dispLon = (box[0] + box[2]) / 2;
+    var dispLat = (box[1] + box[3]) / 2;
+    var bldgOffset = geoJsonLayerOffsets['KMC_Buildings'];
+    var lon = dispLon - (bldgOffset ? bldgOffset.x || 0 : 0);
+    var lat = dispLat - (bldgOffset ? bldgOffset.y || 0 : 0);
     var code8 = kmcEncodePlusCode8(lat, lon);
     var bldgId = feat.properties && feat.properties.building_id;
     setKmcStatus('Looking up building ' + (bldgId || '') + ' (' + code8 + ')…');
@@ -3432,7 +3504,7 @@ and the WME CSS-variable theming are borrowed from the Croatian WMS layers scrip
       if (!match) {
         setKmcStatus('No house number record for this building (' + code8 + ')');
         showWMSPopupAtPixel(
-          { lon: lon, lat: lat },
+          { lon: dispLon, lat: dispLat },
           '<div style="font-size:12px;">No house number found.<br><b>Building ID:</b> ' +
             kmcEscapeHtml(bldgId || '—') +
             '<br><b>Plus cell:</b> ' +
@@ -5000,6 +5072,7 @@ and the WME CSS-variable theming are borrowed from the Croatian WMS layers scrip
         await redrawGeoJsonLayer(info);
       }
     }
+    saveGeoJsonOffsetsState();
 
     const shiftMsg = layersToShift.length > 1 
       ? `Ward ${wardNo} layers shifted ${dist} meters ${direction}`
@@ -5042,7 +5115,7 @@ and the WME CSS-variable theming are borrowed from the Croatian WMS layers scrip
         translateGeoJsonFeatures(info.sdkFeatures, -offset.x, -offset.y);
 
         // Reset offset
-        geoJsonLayerOffsets[resetLayerName] = { x: 0, y: 0 };
+        delete geoJsonLayerOffsets[resetLayerName];
 
         // Clear and re-window (or re-render the whole layer when the view filter is off)
         // so in-view features actually move back to their original coordinates.
@@ -5055,6 +5128,7 @@ and the WME CSS-variable theming are borrowed from the Croatian WMS layers scrip
         }
       }
     }
+    if (hasOffset) saveGeoJsonOffsetsState();
 
     if (hasOffset) {
       const resetMsg = layersToReset.length > 1
@@ -5079,6 +5153,7 @@ and the WME CSS-variable theming are borrowed from the Croatian WMS layers scrip
       loadNpGisState();
       loadPostalState();
       loadClosureState();
+      loadGeoJsonOffsetsState();
 
       WMSLayersTechSource.tileSizeG = new OL.Size(512, 512);
     WMSLayersTechSource.resolutions = [
@@ -6769,14 +6844,25 @@ and the WME CSS-variable theming are borrowed from the Croatian WMS layers scrip
     }
 
     // Human-readable form of an offset, e.g. "260 m W, 20 m N" (or "none").
+    function formatShiftMetersValue(val) {
+      var abs = Math.abs(val || 0);
+      if (abs < 0.05) return '';
+      var rounded = Math.round(abs * 10) / 10;
+      return String(rounded);
+    }
+
+    function formatShiftPairMeters(east, north) {
+      var parts = [];
+      var eStr = formatShiftMetersValue(east);
+      var nStr = formatShiftMetersValue(north);
+      if (eStr) parts.push(eStr + ' m ' + (east > 0 ? 'E' : 'W'));
+      if (nStr) parts.push(nStr + ' m ' + (north > 0 ? 'N' : 'S'));
+      return parts.length ? parts.join(', ') : 'none';
+    }
+
     function describeWmsOffset(offset) {
       var meters = wmsContentMetersFromOffset(offset);
-      var east = Math.round(meters.east);
-      var north = Math.round(meters.north);
-      var parts = [];
-      if (east) parts.push(Math.abs(east) + ' m ' + (east > 0 ? 'E' : 'W'));
-      if (north) parts.push(Math.abs(north) + ' m ' + (north > 0 ? 'N' : 'S'));
-      return parts.length ? parts.join(', ') : 'none';
+      return formatShiftPairMeters(meters.east, meters.north);
     }
 
     // A GeoJSON layer's offset is stored in degrees, so it is converted back to metres
@@ -6787,18 +6873,50 @@ and the WME CSS-variable theming are borrowed from the Croatian WMS layers scrip
       var metersPerDegreeLon = (40075000 * Math.cos((centerLat * Math.PI) / 180)) / 360;
       var east = offset.x * metersPerDegreeLon;
       var north = offset.y * 111320;
-      var parts = [];
-      if (Math.round(east)) parts.push(Math.abs(Math.round(east)) + ' m ' + (east > 0 ? 'E' : 'W'));
-      if (Math.round(north)) parts.push(Math.abs(Math.round(north)) + ' m ' + (north > 0 ? 'N' : 'S'));
-      return parts.length ? parts.join(', ') : 'none';
+      return formatShiftPairMeters(east, north);
     }
 
-    // Apply a shift to a layer and arm its getURL patch, so the correction is already
-    // active when the layer is switched on and requests its first tile.
+    function isXyzLayer(layer) {
+      return !!layer && layer.CLASS_NAME === 'OpenLayers.Layer.XYZ';
+    }
+
+    // Shift an OL.Layer.XYZ via CSS transform so sub-tile offsets are smooth with zero
+    // extra tile requests. Positive offset.x moves content west (negative translateX);
+    // positive offset.y moves content south (positive translateY).
+    function applyXyzLayerTransform(layer) {
+      if (!isXyzLayer(layer) || !layer.div) return;
+      var offset = wmsLayerOffsets[layer.name];
+      if (!offset || (!offset.x && !offset.y)) {
+        layer.div.style.transform = '';
+        return;
+      }
+      var res = W.map && typeof W.map.getResolution === 'function' ? W.map.getResolution() : 0;
+      if (!res || !isFinite(res)) return;
+      var tx = -offset.x / res;
+      var ty = offset.y / res;
+      layer.div.style.transform = 'translate(' + tx + 'px, ' + ty + 'px)';
+    }
+
+    function refreshAllXyzLayerTransforms() {
+      var targets = wmsTogglersOnMap();
+      targets.forEach(function (entry) {
+        if (!entry.toggler || entry.toggler.serviceType !== 'XYZ') return;
+        entry.toggler.layerArray.forEach(function (item) {
+          if (item.layer) applyXyzLayerTransform(item.layer);
+        });
+      });
+    }
+
+    // Apply a shift to a layer and arm its getURL patch (for WMS) or CSS transform (for XYZ),
+    // so the correction is already active when the layer is switched on.
     function setWmsLayerOffset(layer, offset) {
       if (!layer) return;
-      patchWMSLayerGetURL(layer);
       wmsLayerOffsets[layer.name] = { x: offset.x, y: offset.y };
+      if (isXyzLayer(layer)) {
+        applyXyzLayerTransform(layer);
+      } else {
+        patchWMSLayerGetURL(layer);
+      }
     }
 
     // Reads a preset written in map terms: { west: 260, north: 20 } means the content
@@ -6823,7 +6941,94 @@ and the WME CSS-variable theming are borrowed from the Croatian WMS layers scrip
     // pad is shared by both layer kinds, so the line describes whichever one is
     // selected - WMS offsets come from the preset/remembered maps, GeoJSON offsets
     // from the pad's own accumulated degrees.
+    var resetAllShiftsBtn = null;
+
+    // Populates the "Currently shifted layers" readout below the D-pad and updates the
+    // "Reset Shift to All Layers" button disabled state.
+    function refreshShiftedLayersList() {
+      var listEl = document.getElementById('WMSShiftedLayersList');
+      var entries = [];
+      var hasUserShift = false;
+      var attached = [];
+      try {
+        attached = W.map.getLayers();
+      } catch (e) {
+        attached = [];
+      }
+
+      var seenWmsLayerNames = {};
+      for (var key in WMSLayerTogglers) {
+        var toggler = WMSLayerTogglers[key];
+        if (!toggler || !Array.isArray(toggler.layerArray) || !toggler.layerArray.length) continue;
+        var firstLayer = toggler.layerArray[0] && toggler.layerArray[0].layer;
+        if (!firstLayer) continue;
+        toggler.layerArray.forEach(function (item) {
+          if (item.layer) seenWmsLayerNames[item.layer.name] = true;
+        });
+        var offset = wmsLayerOffsets[firstLayer.name];
+        var desc = describeWmsOffset(offset);
+        if (desc === 'none') continue;
+        var isPreset = wmsSameOffset(wmsLayerPresetOffsets[firstLayer.name], offset);
+        if (!isPreset) hasUserShift = true;
+        var isOnMap = toggler.layerArray.some(function (item) {
+          return !!item.layer && attached.indexOf(item.layer) !== -1;
+        });
+        var tag = isPreset ? ' (default)' : !isOnMap ? ' (saved)' : '';
+        entries.push({
+          label: toggler.layerName || firstLayer.name,
+          value: desc + tag,
+        });
+      }
+
+      var storedWms = loadStoredLayerOffsets();
+      Object.keys(storedWms).forEach(function (layerName) {
+        if (seenWmsLayerNames[layerName]) return;
+        var m = storedWms[layerName];
+        if (!m) return;
+        var desc = formatShiftPairMeters(m.east || 0, m.north || 0);
+        if (desc === 'none') return;
+        hasUserShift = true;
+        entries.push({ label: layerName, value: desc + ' (saved)' });
+      });
+
+      Object.keys(geoJsonLayerOffsets)
+        .sort()
+        .forEach(function (layerName) {
+          var off = geoJsonLayerOffsets[layerName];
+          var desc = describeGeoJsonOffset(off);
+          if (desc === 'none') return;
+          hasUserShift = true;
+          var isLoaded = !!findGeoJsonLayer(layerName);
+          entries.push({
+            label: layerName,
+            value: desc + (isLoaded ? '' : ' (saved)'),
+          });
+        });
+
+      if (resetAllShiftsBtn) {
+        resetAllShiftsBtn.disabled = !hasUserShift;
+      }
+      if (!listEl) return;
+      listEl.innerHTML = '';
+      if (entries.length === 0) {
+        listEl.appendChild(npwCreate('div', 'npw-attr-empty', 'No layers currently shifted.'));
+        return;
+      }
+      entries.forEach(function (entry) {
+        var row = npwCreate('div', 'npw-attr-row');
+        var keyEl = npwCreate('span', 'npw-attr-key', entry.label);
+        keyEl.title = entry.label;
+        var valEl = npwCreate('span', 'npw-attr-value', entry.value);
+        valEl.title = entry.value;
+        row.appendChild(keyEl);
+        row.appendChild(valEl);
+        listEl.appendChild(row);
+      });
+    }
+    refreshShiftedLayersListHook = refreshShiftedLayersList;
+
     function refreshWmsShiftStatus() {
+      refreshShiftedLayersList();
       var el = document.getElementById('WMSShiftStatus');
       if (!el) return;
       var target = selectedShiftTarget();
@@ -6854,7 +7059,11 @@ and the WME CSS-variable theming are borrowed from the Croatian WMS layers scrip
       var byName = {};
       for (var key in WMSLayerTogglers) {
         WMSLayerTogglers[key].layerArray.forEach(function (item) {
-          if (item.layer && typeof item.serviceType === 'string' && item.serviceType.indexOf('WMS') === 0) {
+          if (
+            item.layer &&
+            typeof item.serviceType === 'string' &&
+            (item.serviceType.indexOf('WMS') === 0 || item.serviceType === 'XYZ')
+          ) {
             byName[item.layer.name] = item.layer;
           }
         });
@@ -6935,7 +7144,14 @@ and the WME CSS-variable theming are borrowed from the Croatian WMS layers scrip
           refreshNpGisLevelSwatches();
         },
       },
-      { id: 'shifting', label: 'Shifting', title: 'Shift a layer and adjust its opacity' },
+      {
+        id: 'shifting',
+        label: 'Shifting',
+        title: 'Shift a layer and adjust its opacity',
+        onShow: function () {
+          refreshWmsShiftStatus();
+        },
+      },
       {
         id: 'settings',
         label: 'Settings',
@@ -7465,6 +7681,15 @@ and the WME CSS-variable theming are borrowed from the Croatian WMS layers scrip
         resetSelectedLayerShift();
       }
     );
+    resetAllShiftsBtn = npwButton(
+      shiftContainer,
+      'Reset Shift to All Layers',
+      'Reset user shifts across all WMS, XYZ, and GeoJSON layers',
+      'danger'
+    );
+    resetAllShiftsBtn.addEventListener('click', function () {
+      resetAllLayerShifts();
+    });
     section.appendChild(shiftContainer);
 
     // Shows the shift currently applied to the selected layer, including a built-in
@@ -7472,6 +7697,14 @@ and the WME CSS-variable theming are borrowed from the Croatian WMS layers scrip
     var wmsShiftStatus = npwCreate('div', 'npw-status', '');
     wmsShiftStatus.id = 'WMSShiftStatus';
     section.appendChild(wmsShiftStatus);
+
+    var shiftedListLabel = npwCreate('span', 'npw-small-label', 'Currently shifted layers:');
+    shiftedListLabel.style.marginTop = '8px';
+    section.appendChild(shiftedListLabel);
+    var shiftedLayersListEl = npwCreate('div', 'npw-attr-list');
+    shiftedLayersListEl.id = 'WMSShiftedLayersList';
+    section.appendChild(shiftedLayersListEl);
+    refreshShiftedLayersList();
 
     // Helper: patch getURL to apply offset
     function patchWMSLayerGetURL(layer) {
@@ -7574,7 +7807,6 @@ and the WME CSS-variable theming are borrowed from the Croatian WMS layers scrip
       // Apply the same step to every layer of the toggler, remembering each one so the
       // correction survives a page reload.
       layers.forEach(function (layer) {
-        patchWMSLayerGetURL(layer);
         if (!wmsLayerOffsets[layer.name]) wmsLayerOffsets[layer.name] = { x: 0, y: 0 };
         wmsLayerOffsets[layer.name].x += dx;
         wmsLayerOffsets[layer.name].y += dy;
@@ -7582,7 +7814,12 @@ and the WME CSS-variable theming are borrowed from the Croatian WMS layers scrip
           wmsLayerOriginalOffsets[layer.name] = { x: 0, y: 0 };
         }
         rememberWmsLayerOffset(layer.name);
-        layer.redraw();
+        if (isXyzLayer(layer)) {
+          applyXyzLayerTransform(layer);
+        } else {
+          patchWMSLayerGetURL(layer);
+          layer.redraw();
+        }
       });
       refreshWmsShiftStatus();
       // Show WazeToastr alert
@@ -7600,12 +7837,16 @@ and the WME CSS-variable theming are borrowed from the Croatian WMS layers scrip
       var stored = loadStoredLayerOffsets();
       var presetText = null;
       layers.forEach(function (layer) {
-        patchWMSLayerGetURL(layer);
         var preset = wmsLayerPresetOffsets[layer.name];
         if (presetText === null && preset) presetText = describeWmsOffset(preset);
         wmsLayerOffsets[layer.name] = preset ? { x: preset.x, y: preset.y } : { x: 0, y: 0 };
         delete stored[layer.name];
-        layer.redraw();
+        if (isXyzLayer(layer)) {
+          applyXyzLayerTransform(layer);
+        } else {
+          patchWMSLayerGetURL(layer);
+          layer.redraw();
+        }
       });
       saveStoredLayerOffsets(stored);
       refreshWmsShiftStatus();
@@ -7649,6 +7890,74 @@ and the WME CSS-variable theming are borrowed from the Croatian WMS layers scrip
         refreshWmsShiftStatus();
       } else {
         resetWMSLayerShift(target.name);
+      }
+    }
+
+    async function resetAllLayerShifts() {
+      var resetCount = 0;
+
+      // 1. Reset all WMS and XYZ layers back to built-in presets (or {0, 0}).
+      var attached = [];
+      try {
+        attached = W.map.getLayers();
+      } catch (e) {
+        attached = [];
+      }
+      var layersByName = allWmsLayersByName();
+      var storedWms = loadStoredLayerOffsets();
+      var wmsNames = {};
+      Object.keys(layersByName).forEach(function (n) { wmsNames[n] = true; });
+      Object.keys(wmsLayerOffsets).forEach(function (n) { wmsNames[n] = true; });
+      Object.keys(storedWms).forEach(function (n) { wmsNames[n] = true; });
+
+      Object.keys(wmsNames).forEach(function (layerName) {
+        var preset = wmsLayerPresetOffsets[layerName] || { x: 0, y: 0 };
+        var cur = wmsLayerOffsets[layerName];
+        var hadStored = Object.prototype.hasOwnProperty.call(storedWms, layerName);
+        var changed = hadStored || (cur && !wmsSameOffset(cur, preset));
+        if (!changed) return;
+        resetCount++;
+        wmsLayerOffsets[layerName] = { x: preset.x, y: preset.y };
+        var layer = layersByName[layerName];
+        if (!layer) return;
+        var isOnMap = attached.indexOf(layer) !== -1;
+        if (isXyzLayer(layer)) {
+          applyXyzLayerTransform(layer);
+        } else if (isOnMap) {
+          patchWMSLayerGetURL(layer);
+          layer.redraw();
+        }
+      });
+      saveStoredLayerOffsets({});
+
+      // 2. Reset all GeoJSON feature layers (loaded + remembered off-map offsets).
+      for (var i = 0; i < loadedGeoJSONLayers.length; i++) {
+        var info = loadedGeoJSONLayers[i];
+        var off = geoJsonLayerOffsets[info.name];
+        if (off && (off.x || off.y)) {
+          translateGeoJsonFeatures(info.sdkFeatures, -off.x, -off.y);
+          if (lmcViewFilterEnabled) {
+            await wmeSDK.Map.removeAllFeaturesFromLayer({ layerName: info.name });
+            lmcLayerWindows[info.name] = { box: null, ids: {} };
+            await windowLayerFeatures(info, true);
+          } else {
+            await redrawGeoJsonLayer(info);
+          }
+        }
+      }
+      var geoNames = Object.keys(geoJsonLayerOffsets);
+      geoNames.forEach(function (name) {
+        var off = geoJsonLayerOffsets[name];
+        if (off && (off.x || off.y)) resetCount++;
+      });
+      geoJsonLayerOffsets = {};
+      saveGeoJsonOffsetsState();
+
+      refreshWmsShiftStatus();
+      if (resetCount > 0) {
+        WazeToastr.Alerts.success('All Shifts Reset', 'Reset shifts across all shifted layers.', false, false, 2000);
+      } else {
+        WazeToastr.Alerts.info('No Shifts', 'No layers currently have custom shifts.', false, false, 2000);
       }
     }
 
@@ -8519,6 +8828,7 @@ and the WME CSS-variable theming are borrowed from the Croatian WMS layers scrip
       syncOpacityControlToSelection();
       refreshWmsShiftStatus();
       applyZOrdering();
+      refreshAllXyzLayerTransforms();
     };
     wmeSDK.Events.on({ eventName: 'wme-map-layer-added', eventHandler: onMapLayerListChanged });
     wmeSDK.Events.on({ eventName: 'wme-map-layer-removed', eventHandler: onMapLayerListChanged });
@@ -8527,6 +8837,7 @@ and the WME CSS-variable theming are borrowed from the Croatian WMS layers scrip
       eventHandler: function () {
         applyZOrdering();
         refreshMapCenterLat();
+        refreshAllXyzLayerTransforms();
         // Panning/zooming changes which wards are in view for the auto-loaders and which
         // features belong on the layers for the view window.
         scheduleLmcViewportUpdate();
@@ -8822,6 +9133,7 @@ and the WME CSS-variable theming are borrowed from the Croatian WMS layers scrip
           sphericalMercator: true,
           isBaseLayer: false,
           visibility: false,
+          buffer: 1,
           RESOLUTION_PROPERTIES: {},
           resolutions: WMSLayersTechSource.resolutions,
           serverResolutions: WMSLayersTechSource.resolutions.slice(0, 'maxZoom' in service && service.maxZoom > 0 ? service.maxZoom : 23),
@@ -8876,6 +9188,7 @@ For GIS tools or legacy clients, use WMS 1.1.1 + EPSG:4326.*/
   var WMS_COLLAPSED_STORAGE_KEY = '_wme_nepali_wms_collapsed';
   var WMS_SUBTAB_STORAGE_KEY = '_wme_nepali_wms_subtab';
   var WMS_LAYER_OFFSETS_STORAGE_KEY = '_wme_nepali_wms_layer_offsets';
+  var GEOJSON_LAYER_OFFSETS_STORAGE_KEY = '_wme_nepali_geojson_offsets';
   var masterLayerToggleOn = true;
 
   // Panel stylesheet. The crimson accent (#DC143C = Nepal crimson) is used for
@@ -9236,6 +9549,39 @@ For GIS tools or legacy clients, use WMS 1.1.1 + EPSG:4326.*/
 
   function saveStoredLayerOffsets(all) {
     npwSaveJson(WMS_LAYER_OFFSETS_STORAGE_KEY, all);
+  }
+
+  function loadGeoJsonOffsetsState() {
+    var all = npwLoadJson(GEOJSON_LAYER_OFFSETS_STORAGE_KEY, {});
+    var clean = {};
+    if (all && typeof all === 'object') {
+      Object.keys(all).forEach(function (name) {
+        var entry = all[name];
+        if (!entry || typeof entry !== 'object') return;
+        var x = Number(entry.x) || 0;
+        var y = Number(entry.y) || 0;
+        if (Math.abs(x) > 1e-12 || Math.abs(y) > 1e-12) {
+          clean[name] = { x: x, y: y };
+        }
+      });
+    }
+    geoJsonLayerOffsets = clean;
+  }
+
+  function saveGeoJsonOffsetsState() {
+    var clean = {};
+    Object.keys(geoJsonLayerOffsets).forEach(function (name) {
+      var entry = geoJsonLayerOffsets[name];
+      if (!entry) return;
+      var x = Number(entry.x) || 0;
+      var y = Number(entry.y) || 0;
+      if (Math.abs(x) > 1e-12 || Math.abs(y) > 1e-12) {
+        clean[name] = { x: x, y: y };
+      } else {
+        delete geoJsonLayerOffsets[name];
+      }
+    });
+    npwSaveJson(GEOJSON_LAYER_OFFSETS_STORAGE_KEY, clean);
   }
 
   // Register the single master checkbox that owns every layer of the script.
@@ -11249,6 +11595,10 @@ For GIS tools or legacy clients, use WMS 1.1.1 + EPSG:4326.*/
 
       if (sdkFeatures.length === 0) {
         throw new Error('No valid features could be parsed from GeoJSON');
+      }
+      const existingGeoOffset = geoJsonLayerOffsets[layerName];
+      if (existingGeoOffset && (existingGeoOffset.x || existingGeoOffset.y)) {
+        translateGeoJsonFeatures(sdkFeatures, existingGeoOffset.x, existingGeoOffset.y);
       }
       
       // Declarative SDK styling. The structure comes from the layer type and every
