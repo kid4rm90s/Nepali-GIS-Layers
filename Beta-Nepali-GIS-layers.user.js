@@ -1,6 +1,6 @@
 // ==UserScript==
 // @name          Nepali GIS layers Beta
-// @version       2026.12.29.004
+// @version       2027.01.01.001
 // @author        kid4rm90s
 // @description   Displays layers from Nepali GIS services in WME
 // @include      /^https:\/\/(www|beta)\.waze\.com\/(?!user\/)(.{2,6}\/)?editor.*$/
@@ -48,7 +48,8 @@ and the WME CSS-variable theming are borrowed from the Croatian WMS layers scrip
 /* global pannellum */
 /* global preeti */
 /* global getWmeSdk */
-
+/**To Do* */
+/*When you're ready, we can replace isNodePartial in WME EZRoad Mod beta.user.js (and W.map.getResolution() in Beta-Nepali-GIS-layers.user.js) right now — or wait until Jan 19, 2027 to do the full migration batch.*/
 (function main() {
   ('use strict');
   const updateMessage =
@@ -2313,9 +2314,9 @@ and the WME CSS-variable theming are borrowed from the Croatian WMS layers scrip
 
   /* ------------------------------------------------------------------
      "KMC GIS Layers" (gis.kathmandu.gov.np)
-     7 vector layers (JSON + WKT) and 2 Mapbox Vector Tile layers (MVT at z=17),
-     all stored permanently in IndexedDB 3 ('kmc' store, no TTL) with safe
-     fetch-before-overwrite refresh.
+     8 vector layers (JSON + WKT), 2 Mapbox Vector Tile layers (MVT at z=17),
+     and 1 House Numbers layer (8-char Plus Code cells), all stored permanently
+     in IndexedDB 3 ('kmc' store, no TTL) with safe fetch-before-overwrite refresh.
      ------------------------------------------------------------------ */
   var KMC_AUTO_STORAGE_KEY = NPW_STORAGE.kmcAuto;
   var KMC_CATEGORY_NAME = 'KMC GIS Layers';
@@ -2323,6 +2324,9 @@ and the WME CSS-variable theming are borrowed from the Croatian WMS layers scrip
   var KMC_TILE_ZOOM = 17;
   var KMC_TILE_MIN_MAP_ZOOM = 16;
   var KMC_MAX_TILES_PER_VIEW = 25;
+  var KMC_HN_LAYER_NAME = 'KMC_House_Numbers';
+  var KMC_HN_MIN_MAP_ZOOM = 17;
+  var KMC_HN_MAX_CELLS_PER_VIEW = 25;
   var KMC_DEBOUNCE_MS = 450;
   var KMC_BBOX = [85.25, 27.65, 85.39, 27.77]; // [minLon, minLat, maxLon, maxLat]
   var KMC_VECTOR_BASE = 'https://gis.kathmandu.gov.np/api/v1/vector/layers/';
@@ -2341,6 +2345,7 @@ and the WME CSS-variable theming are borrowed from the Croatian WMS layers scrip
     { key: 'hospitals',    id: 8, kind: 'vector', label: 'Hospitals',             layerName: 'KMC_Hospitals',    layerType: 'kmc_hospital',    color: '#dc2626', fillOpacity: 0.25 },
     { key: 'buildings',    kind: 'mvt', tileType: 'building', label: 'Buildings (z17)', layerName: 'KMC_Buildings', layerType: 'kmc_building', color: '#1202a5', fillOpacity: 0.00 },
     { key: 'roads',        kind: 'mvt', tileType: 'road',     label: 'Roads (z17)',     layerName: 'KMC_Roads',     layerType: 'kmc_road',     color: '#3949AB', fillOpacity: 0 },
+    { key: 'house_numbers', kind: 'house_numbers', label: 'House Numbers', layerName: KMC_HN_LAYER_NAME, layerType: 'kmc_house_numbers', color: '#00BFA5', fillOpacity: 0.2 },
   ];
 
   var kmcEnabledLayers = {};
@@ -2348,6 +2353,7 @@ and the WME CSS-variable theming are borrowed from the Croatian WMS layers scrip
   var kmcEnabledBuildingWards = {};
   var kmcGroupOpacity = 1;
   var kmcDecodedTileCache = new Map(); // cacheKey -> GeoJSON Feature[]
+  var kmcLastHnCellsKey = '';
   var kmcViewportTimer = null;
   var kmcViewportRunning = false;
   var kmcViewportPending = false;
@@ -2400,6 +2406,8 @@ and the WME CSS-variable theming are borrowed from the Croatian WMS layers scrip
         state.lineSize = 2;
       } else if (def.key === 'buildings') {
         state.lineSize = 2;
+      } else if (def.key === 'house_numbers') {
+        state.lineSize = 1;
       }
     };
   }
@@ -3009,6 +3017,136 @@ and the WME CSS-variable theming are borrowed from the Croatian WMS layers scrip
     return { tiles: tiles.length, features: allFeatures.length, zoomBlocked: false };
   }
 
+  function kmcHasViewportLayerEnabled() {
+    return !!(kmcEnabledLayers.buildings || kmcEnabledLayers.roads || kmcEnabledLayers.house_numbers);
+  }
+
+  function kmcVisiblePlusCodesForExtent(extent, center) {
+    var minLon = Math.max(extent[0], KMC_BBOX[0]);
+    var minLat = Math.max(extent[1], KMC_BBOX[1]);
+    var maxLon = Math.min(extent[2], KMC_BBOX[2]);
+    var maxLat = Math.min(extent[3], KMC_BBOX[3]);
+    if (minLon >= maxLon || minLat >= maxLat) return [];
+    var minLatIdx = Math.floor((minLat + 90) * 400);
+    var maxLatIdx = Math.floor((maxLat + 90) * 400);
+    var minLonIdx = Math.floor((minLon + 180) * 400);
+    var maxLonIdx = Math.floor((maxLon + 180) * 400);
+    var centerLat = center && !isNaN(Number(center.lat)) ? Number(center.lat) : (minLat + maxLat) / 2;
+    var centerLon = center && !isNaN(Number(center.lon)) ? Number(center.lon) : (minLon + maxLon) / 2;
+    var cells = [];
+    for (var latIdx = minLatIdx; latIdx <= maxLatIdx; latIdx++) {
+      var cellLat = (latIdx + 0.5) / 400 - 90;
+      for (var lonIdx = minLonIdx; lonIdx <= maxLonIdx; lonIdx++) {
+        var cellLon = (lonIdx + 0.5) / 400 - 180;
+        var dLat = cellLat - centerLat;
+        var dLon = cellLon - centerLon;
+        cells.push({
+          code: kmcEncodePlusCode8(cellLat, cellLon),
+          distSq: dLat * dLat + dLon * dLon,
+        });
+      }
+    }
+    cells.sort(function (a, b) { return a.distSq - b.distSq; });
+    if (cells.length > KMC_HN_MAX_CELLS_PER_VIEW) {
+      cells = cells.slice(0, KMC_HN_MAX_CELLS_PER_VIEW);
+    }
+    return cells.map(function (c) { return c.code; });
+  }
+
+  async function kmcUpdateHouseNumbersLayer(def, extent, zoom, center) {
+    if (!kmcEnabledLayers[def.key]) {
+      if (findGeoJsonLayer(def.layerName)) await removeLmcLayer(def.layerName);
+      kmcLastHnCellsKey = '';
+      return { cells: 0, features: 0, zoomBlocked: false };
+    }
+    if (zoom < KMC_HN_MIN_MAP_ZOOM) {
+      return { cells: 0, features: 0, zoomBlocked: true };
+    }
+    var cells = kmcVisiblePlusCodesForExtent(extent, center);
+    if (cells.length === 0) {
+      return { cells: 0, features: 0, zoomBlocked: false };
+    }
+    var cellsKey = cells.slice().sort().join(',');
+    var existingLayer = findGeoJsonLayer(def.layerName);
+    if (existingLayer && cellsKey === kmcLastHnCellsKey) {
+      return {
+        cells: cells.length,
+        features: (existingLayer.sdkFeatures && existingLayer.sdkFeatures.length) || 0,
+        zoomBlocked: false,
+      };
+    }
+
+    var allFeatures = [];
+    var seen = {};
+    var hadError = false;
+    for (var i = 0; i < cells.length; i++) {
+      var code8 = cells[i];
+      if (!kmcEnabledLayers[def.key]) return { cells: 0, features: 0, zoomBlocked: false };
+      setKmcStatus('Loading ' + def.label + ': ' + (i + 1) + '/' + cells.length + ' cell(s)…');
+      try {
+        var recs = await kmcFetchPlusCodeCell(code8, false);
+        for (var j = 0; j < recs.length; j++) {
+          var r = recs[j];
+          var lat = Number(r.lat_field);
+          var lon = Number(r.long_field);
+          if (isNaN(lat) || isNaN(lon)) continue;
+          var dedupKey = (r.building_id !== undefined && r.building_id !== null)
+            ? 'b:' + r.building_id
+            : (r.id !== undefined && r.id !== null ? 'i:' + r.id : null);
+          if (dedupKey) {
+            if (seen[dedupKey]) continue;
+            seen[dedupKey] = true;
+          }
+          var houseNo = r.house_no !== null && r.house_no !== undefined ? String(r.house_no).trim() : '';
+          var roadEn = r.road && r.road.road_name_en ? String(r.road.road_name_en).trim() : '';
+          var labelParts = [];
+          if (houseNo) labelParts.push(houseNo);
+          if (roadEn) labelParts.push(roadEn);
+          allFeatures.push({
+            type: 'Feature',
+            geometry: { type: 'Point', coordinates: [lon, lat] },
+            properties: {
+              id: r.id,
+              building_id: r.building_id,
+              house_no: r.house_no,
+              road_name_en: roadEn,
+              custom_label: labelParts.join('\n'),
+            },
+          });
+        }
+      } catch (e) {
+        hadError = true;
+        console.warn(scriptName + ': KMC house number cell failed ' + code8, e);
+      }
+    }
+
+    existingLayer = findGeoJsonLayer(def.layerName);
+    if (kmcEnabledLayers[def.key]) {
+      if (existingLayer) {
+        await kmcReplaceLayerFeaturesInPlace(existingLayer, allFeatures);
+      } else if (allFeatures.length > 0) {
+        layerStyleAugments[def.layerName] = kmcStyleAugment(def);
+        try {
+          await createGeoJSONLayer(
+            { type: 'FeatureCollection', features: allFeatures },
+            def.layerName,
+            'KMC House Numbers',
+            def.layerType
+          );
+          await wmeSDK.Map.setLayerOpacity({ layerName: def.layerName, opacity: kmcGroupOpacity });
+        } catch (e) {
+          delete layerStyleAugments[def.layerName];
+          throw e;
+        }
+      }
+      kmcLastHnCellsKey = hadError ? '' : cellsKey;
+    } else if (existingLayer) {
+      await removeLmcLayer(def.layerName);
+      kmcLastHnCellsKey = '';
+    }
+    return { cells: cells.length, features: allFeatures.length, zoomBlocked: false };
+  }
+
   async function kmcUpdateIdleStatus() {
     var activeCount = KMC_LAYERS.filter(function (d) { return !!kmcEnabledLayers[d.key]; }).length;
     var meta = await idbCacheGetMeta(KMC_CACHE_STORE);
@@ -3018,16 +3156,24 @@ and the WME CSS-variable theming are borrowed from the Croatian WMS layers scrip
       return;
     }
     var mvtOn = !!kmcEnabledLayers.buildings || !!kmcEnabledLayers.roads;
+    var hnOn = !!kmcEnabledLayers.house_numbers;
     var zoom = wmeSDK && wmeSDK.Map ? await wmeSDK.Map.getZoomLevel() : 0;
+    var zoomHints = [];
     if (mvtOn && zoom < KMC_TILE_MIN_MAP_ZOOM) {
-      setKmcStatus(activeCount + ' layer(s) on · Zoom ' + KMC_TILE_MIN_MAP_ZOOM + '+ for Buildings/Roads' + datePart);
+      zoomHints.push('Zoom ' + KMC_TILE_MIN_MAP_ZOOM + '+ for Buildings/Roads');
+    }
+    if (hnOn && zoom < KMC_HN_MIN_MAP_ZOOM) {
+      zoomHints.push('Zoom ' + KMC_HN_MIN_MAP_ZOOM + '+ for House Numbers');
+    }
+    if (zoomHints.length > 0) {
+      setKmcStatus(activeCount + ' layer(s) on · ' + zoomHints.join(', ') + datePart);
       return;
     }
     setKmcStatus(activeCount + ' layer(s) active' + datePart);
   }
 
   async function updateKmcViewportLayers() {
-    if (!kmcEnabledLayers.buildings && !kmcEnabledLayers.roads) {
+    if (!kmcHasViewportLayerEnabled()) {
       await kmcUpdateIdleStatus();
       return;
     }
@@ -3045,6 +3191,10 @@ and the WME CSS-variable theming are borrowed from the Croatian WMS layers scrip
       if (kmcEnabledLayers.roads) {
         await kmcUpdateMvtLayer(kmcLayerDef('roads'), extent, zoom);
       }
+      if (kmcEnabledLayers.house_numbers) {
+        var center = await wmeSDK.Map.getMapCenter();
+        await kmcUpdateHouseNumbersLayer(kmcLayerDef('house_numbers'), extent, zoom, center);
+      }
       await kmcUpdateIdleStatus();
     } catch (e) {
       console.error(scriptName + ': KMC viewport update failed', e);
@@ -3059,7 +3209,7 @@ and the WME CSS-variable theming are borrowed from the Croatian WMS layers scrip
   }
 
   function scheduleKmcViewportUpdate() {
-    if (!kmcEnabledLayers.buildings && !kmcEnabledLayers.roads) return;
+    if (!kmcHasViewportLayerEnabled()) return;
     clearTimeout(kmcViewportTimer);
     kmcViewportTimer = setTimeout(function () {
       kmcViewportTimer = null;
@@ -3076,6 +3226,7 @@ and the WME CSS-variable theming are borrowed from the Croatian WMS layers scrip
     categoryCountRefreshers.forEach(function (refresh) { refresh(); });
 
     if (!enabled) {
+      if (key === 'house_numbers') kmcLastHnCellsKey = '';
       if (findGeoJsonLayer(def.layerName)) await removeLmcLayer(def.layerName);
       await kmcUpdateIdleStatus();
       return;
@@ -3101,7 +3252,7 @@ and the WME CSS-variable theming are borrowed from the Croatian WMS layers scrip
         });
       }
     });
-    if (kmcEnabledLayers.buildings || kmcEnabledLayers.roads) {
+    if (kmcHasViewportLayerEnabled()) {
       scheduleKmcViewportUpdate();
     } else {
       kmcUpdateIdleStatus();
@@ -3119,10 +3270,7 @@ and the WME CSS-variable theming are borrowed from the Croatian WMS layers scrip
         removed++;
       }
     }
-    if (findGeoJsonLayer(KMC_HN_LAYER_NAME)) {
-      await removeLmcLayer(KMC_HN_LAYER_NAME);
-      removed++;
-    }
+    kmcLastHnCellsKey = '';
     if (findGeoJsonLayer(KMC_HIGHLIGHT_LAYER_NAME)) {
       await removeLmcLayer(KMC_HIGHLIGHT_LAYER_NAME);
       removed++;
@@ -3218,7 +3366,8 @@ and the WME CSS-variable theming are borrowed from the Croatian WMS layers scrip
       }
     }
 
-    if (kmcEnabledLayers.buildings || kmcEnabledLayers.roads) {
+    kmcLastHnCellsKey = '';
+    if (kmcHasViewportLayerEnabled()) {
       await updateKmcViewportLayers();
     } else {
       await kmcUpdateIdleStatus();
@@ -3239,7 +3388,6 @@ and the WME CSS-variable theming are borrowed from the Croatian WMS layers scrip
      including house_no, road EN/NE, ward_no, plus_code, and exact lat/lon.
      ------------------------------------------------------------------ */
   var KMC_BUILDING_SEARCH_BASE = 'https://gis.kathmandu.gov.np/api/v1/building/';
-  var KMC_HN_LAYER_NAME = 'KMC_House_Numbers';
   var KMC_HN_DEFAULT_LABEL = '${house_no}\\n${road_name_en}';
   var KMC_HIGHLIGHT_LAYER_NAME = 'KMC_Search_Highlight';
   var KMC_OLC_ALPHABET = '23456789CFGHJMPQRVWX';
@@ -3404,6 +3552,7 @@ and the WME CSS-variable theming are borrowed from the Croatian WMS layers scrip
     setKmcStatus('Looking up house numbers (' + code8 + ')…');
     try {
       var recs = await kmcFetchPlusCodeCell(code8, false);
+      kmcLastHnCellsKey = '';
       if (findGeoJsonLayer(KMC_HN_LAYER_NAME)) {
         await removeLmcLayer(KMC_HN_LAYER_NAME);
       }
@@ -8111,8 +8260,9 @@ and the WME CSS-variable theming are borrowed from the Croatian WMS layers scrip
       });
 
     // --- "KMC GIS Layers" - Kathmandu Metropolitan City GIS -------------------
-    // 7 vector layers (JSON+WKT) + 2 MVT layers (Buildings & Roads at z=17),
-    // stored permanently in IndexedDB 3 ('kmc' store, no TTL).
+    // 8 vector layers (JSON+WKT) + 2 MVT layers (Buildings & Roads at z=17) +
+    // 1 House Numbers layer (8-char Plus Code cells), stored permanently in
+    // IndexedDB 3 ('kmc' store, no TTL).
     var kmcCard = npwCard(layersPane, KMC_CATEGORY_NAME, {
       collapsible: true,
       storageKey: 'kmc-gis-layers',
@@ -8152,7 +8302,7 @@ and the WME CSS-variable theming are borrowed from the Croatian WMS layers scrip
     kmcOpacityRow.appendChild(kmcOpacityVal);
     kmcBody.appendChild(kmcOpacityRow);
 
-    // Checkboxes for all 9 KMC layers.
+    // Checkboxes for all 11 KMC layers.
     kmcLayerCheckboxes = {};
     KMC_LAYERS.forEach(function (def) {
       var row = npwCreate('div', 'npw-layer-item');
@@ -8175,7 +8325,7 @@ and the WME CSS-variable theming are borrowed from the Croatian WMS layers scrip
       row.appendChild(cb);
       row.appendChild(dot);
       row.appendChild(lbl);
-      if (def.key === 'buildings') {
+      if (def.key === 'house_numbers') {
         var lookupBtn = document.createElement('button');
         lookupBtn.type = 'button';
         lookupBtn.appendChild(npwCreate('i', 'w-icon w-icon-search'));
